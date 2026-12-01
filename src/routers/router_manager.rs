@@ -5,6 +5,7 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
+use crate::core::worker::UNLABELED_WORKER_MODEL_ID;
 use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
 use crate::protocols::spec::{
@@ -25,6 +26,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -180,6 +182,58 @@ impl RouterManager {
         } else {
             None
         }
+    }
+
+    /// A registered child is not necessarily backed by a usable worker pool.
+    fn has_healthy_route(&self) -> bool {
+        let workers = self.worker_registry.get_all();
+
+        // Use the same model-to-router selection as inference, so a Regular
+        // worker does not make an incomplete P/D deployment for its model ready.
+        let regular_router = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.value().clone());
+        if let Some(regular_router) = regular_router {
+            let mut checked_models = HashSet::new();
+            if workers.iter().any(|worker| {
+                worker.is_healthy()
+                    && matches!(worker.worker_type(), WorkerType::Regular)
+                    && checked_models.insert(worker.model_id())
+                    && self
+                        .get_router_for_model(worker.model_id())
+                        .is_some_and(|router| Arc::ptr_eq(&router, &regular_router))
+            }) {
+                return true;
+            }
+        }
+
+        if !self.routers.contains_key(&RouterId::new("http-pd".into())) {
+            return false;
+        }
+
+        let mut prefill = HashSet::new();
+        let mut decode = HashSet::new();
+        for worker in workers.iter().filter(|worker| worker.is_healthy()) {
+            let pool = (worker.model_id(), worker.connection_mode());
+            match worker.worker_type() {
+                WorkerType::Prefill { .. } => {
+                    prefill.insert(pool);
+                }
+                WorkerType::Decode => {
+                    decode.insert(pool);
+                }
+                WorkerType::Regular => {}
+            }
+        }
+        // P/D model matching permits an unknown worker model as a fallback.
+        // Prefill and Decode must still use the same transport.
+        prefill.iter().any(|(model, mode)| {
+            decode.contains(&(*model, mode.clone()))
+                || decode.contains(&(UNLABELED_WORKER_MODEL_ID, mode.clone()))
+        }) || decode
+            .iter()
+            .any(|(_, mode)| prefill.contains(&(UNLABELED_WORKER_MODEL_ID, mode.clone())))
     }
 
     /// Get workers for routing decision
@@ -965,9 +1019,14 @@ impl RouterTrait for RouterManager {
     fn readiness(&self) -> Response {
         if self.routers.is_empty() {
             (StatusCode::SERVICE_UNAVAILABLE, "No routers configured").into_response()
-        } else {
-            // TODO: Check readiness of all routers
+        } else if self.has_healthy_route() {
             (StatusCode::OK, "Ready").into_response()
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No healthy worker route available",
+            )
+                .into_response()
         }
     }
 

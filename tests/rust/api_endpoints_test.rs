@@ -210,6 +210,106 @@ mod health_tests {
     }
 
     #[tokio::test]
+    async fn test_igw_readiness_requires_a_healthy_route() {
+        use vllm_router_rs::core::{BasicWorker, Worker, WorkerType as BackendRole};
+        use vllm_router_rs::routers::router_manager::{RouterId, RouterManager};
+
+        async fn readiness(app: &axum::Router) -> StatusCode {
+            app.clone()
+                .oneshot(Request::get("/readiness").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+
+        let config = RouterConfig {
+            enable_igw: true,
+            policy: PolicyConfig::RoundRobin,
+            ..RouterConfig::default()
+        };
+        let context = common::create_test_context(config.clone());
+        let manager = Arc::new(RouterManager::new(
+            config.clone(),
+            Client::new(),
+            context.worker_registry.clone(),
+            context.policy_registry.clone(),
+        ));
+        let app = common::test_app::create_test_app_with_context(
+            manager.clone(),
+            context.clone(),
+            &config,
+        );
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        let regular = RouterFactory::create_regular_router(&[], &context)
+            .await
+            .unwrap();
+        let pd = RouterFactory::create_vllm_pd_router(
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            &config.policy,
+            &context,
+        )
+        .await
+        .unwrap();
+        manager.register_router(RouterId::new("http-regular".into()), Arc::from(regular));
+        manager.register_router(RouterId::new("http-pd".into()), Arc::from(pd));
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+
+        let register = |url: &str, model: &str, role| {
+            let worker = Arc::new(
+                BasicWorker::new(url.into(), role)
+                    .with_labels([("model_id".into(), model.into())].into()),
+            );
+            worker.set_healthy(true);
+            let id = context.worker_registry.register(worker.clone());
+            (worker, id)
+        };
+
+        let (regular, regular_id) = register(
+            "http://127.0.0.1:9000",
+            "regular-model",
+            BackendRole::Regular,
+        );
+        assert_eq!(readiness(&app).await, StatusCode::OK);
+        regular.set_healthy(false);
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        context.worker_registry.remove(&regular_id);
+
+        let (_, prefill_id) = register(
+            "http://127.0.0.1:9001",
+            "pd-model",
+            BackendRole::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        let (_, shadowed_regular_id) =
+            register("http://127.0.0.1:9005", "pd-model", BackendRole::Regular);
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        context.worker_registry.remove(&shadowed_regular_id);
+
+        register(
+            "http://127.0.0.1:9002",
+            "different-model",
+            BackendRole::Decode,
+        );
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        register("grpc://127.0.0.1:9004", "pd-model", BackendRole::Decode);
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        let (decode, _) = register("http://127.0.0.1:9003", "pd-model", BackendRole::Decode);
+        assert_eq!(readiness(&app).await, StatusCode::OK);
+        decode.set_healthy(false);
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        decode.set_healthy(true);
+        context.worker_registry.remove(&prefill_id);
+        assert_eq!(readiness(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
     async fn test_health_endpoint_details() {
         let ctx = TestContext::new(vec![
             MockWorkerConfig {
