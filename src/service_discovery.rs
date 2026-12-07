@@ -66,6 +66,7 @@ struct TrackedPod {
     worker_url: String,
     /// The PD role at registration time.
     pod_type: Option<PodType>,
+    bootstrap_port: Option<u16>,
     /// The Kubernetes pod UID at registration time.
     uid: Option<String>,
 }
@@ -101,22 +102,28 @@ impl PodInfo {
 
     /// Check if a pod should be included in service discovery
     pub fn should_include(pod: &Pod, config: &ServiceDiscoveryConfig) -> bool {
-        if config.pd_mode {
-            // In PD mode, at least one selector must be non-empty
-            if config.prefill_selector.is_empty() && config.decode_selector.is_empty() {
-                warn!("PD mode enabled but both prefill_selector and decode_selector are empty");
-                return false;
+        Self::resolve_role(pod, config).is_some()
+    }
+
+    fn resolve_role(pod: &Pod, config: &ServiceDiscoveryConfig) -> Option<PodType> {
+        if !config.pd_mode {
+            return Self::matches_selector(pod, &config.selector).then_some(PodType::Regular);
+        }
+        match (
+            Self::matches_selector(pod, &config.prefill_selector),
+            Self::matches_selector(pod, &config.decode_selector),
+        ) {
+            (true, false) => Some(PodType::Prefill),
+            (false, true) => Some(PodType::Decode),
+            (false, false) => None,
+            (true, true) => {
+                warn!(
+                    namespace = pod.metadata.namespace.as_deref().unwrap_or_default(),
+                    pod = pod.metadata.name.as_deref().unwrap_or_default(),
+                    "Pod matches both prefill and decode selectors; excluding it from both pools"
+                );
+                None
             }
-            // In PD mode, pod must match either prefill or decode selector
-            Self::matches_selector(pod, &config.prefill_selector)
-                || Self::matches_selector(pod, &config.decode_selector)
-        } else {
-            // In regular mode, pod must match the general selector
-            if config.selector.is_empty() {
-                warn!("Regular mode enabled but selector is empty");
-                return false;
-            }
-            Self::matches_selector(pod, &config.selector)
         }
     }
 
@@ -136,11 +143,16 @@ impl PodInfo {
             pod.metadata.namespace.as_deref(),
             pod.metadata.name.as_deref(),
         );
-        Self::should_include(pod, config) || tracked_pods.contains_key(&pod_key)
+        tracked_pods.contains_key(&pod_key) || Self::should_include(pod, config)
     }
 
-    /// Unified PodInfo creation with optional PD configuration
+    /// With discovery configured, only return Pods matching exactly one role.
     pub fn from_pod(pod: &Pod, config: Option<&ServiceDiscoveryConfig>) -> Option<Self> {
+        let pod_type = match config {
+            Some(config) => Some(Self::resolve_role(pod, config)?),
+            None => None,
+        };
+
         let name = pod.metadata.name.clone()?;
         let status = pod.status.clone()?;
         let pod_ip: IpAddr = status.pod_ip?.parse().ok()?;
@@ -154,25 +166,6 @@ impl PodInfo {
         };
 
         let pod_status = status.phase.unwrap_or_else(|| "Unknown".to_string());
-
-        // Determine pod type based on labels if config is provided and in PD mode
-        let pod_type = if let Some(config) = config {
-            if config.pd_mode {
-                // Use simplified helper methods for cleaner logic
-                if Self::matches_selector(pod, &config.prefill_selector) {
-                    Some(PodType::Prefill)
-                } else if Self::matches_selector(pod, &config.decode_selector) {
-                    Some(PodType::Decode)
-                } else {
-                    Some(PodType::Regular)
-                }
-            } else {
-                Some(PodType::Regular)
-            }
-        } else {
-            // No config provided, default to None (for backwards compatibility)
-            None
-        };
 
         // Extract bootstrap port from annotations for prefill pods
         let bootstrap_port = if matches!(pod_type, Some(PodType::Prefill)) {
@@ -501,7 +494,7 @@ async fn process_watch_event(
         Event::Init => membership.snapshot = PodSnapshot::default(),
         Event::InitApply(pod) => {
             let terminating = pod.metadata.deletion_timestamp.is_some();
-            if !terminating && PodInfo::should_include(&pod, config) {
+            if !terminating {
                 if let Some(info) =
                     PodInfo::from_pod(&pod, Some(config)).filter(PodInfo::is_healthy)
                 {
@@ -548,8 +541,8 @@ async fn process_watch_event(
                         .reconcile([ip], "terminating", config, tracked, router)
                         .await;
                 }
-            } else if let Some(info) = PodInfo::from_pod(&pod, Some(config))
-                .filter(|info| info.is_healthy() && PodInfo::should_include(&pod, config))
+            } else if let Some(info) =
+                PodInfo::from_pod(&pod, Some(config)).filter(PodInfo::is_healthy)
             {
                 let ip = info.ip;
                 let old = membership.claims.insert(info).filter(|old| *old != ip);
@@ -583,6 +576,7 @@ impl TrackedPod {
     fn matches(&self, info: &PodInfo, url: &str) -> bool {
         self.worker_url == url
             && self.pod_type == info.pod_type
+            && self.bootstrap_port == info.bootstrap_port
             && (info.uid.is_none() || self.uid == info.uid)
     }
 }
@@ -621,6 +615,7 @@ async fn handle_pod_event(
                         // Stale registration: pod was replaced (new IP or UID) or PD role flipped!
                         let old = occ.insert(TrackedPod {
                             worker_url: worker_url.clone(),
+                            bootstrap_port: pod_info.bootstrap_port,
                             pod_type: pod_info.pod_type.clone(),
                             uid: pod_info.uid.clone(),
                         });
@@ -630,6 +625,7 @@ async fn handle_pod_event(
                 std::collections::hash_map::Entry::Vacant(vac) => {
                     vac.insert(TrackedPod {
                         worker_url: worker_url.clone(),
+                        bootstrap_port: pod_info.bootstrap_port,
                         pod_type: pod_info.pod_type.clone(),
                         uid: pod_info.uid.clone(),
                     });
@@ -794,6 +790,7 @@ async fn remove_worker_from_router(
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    mod lifecycle;
     mod watcher;
 
     use super::*;
@@ -1229,6 +1226,7 @@ mod tests {
         let k8s_pod = create_pd_k8s_pod("regular-pod", "10.0.0.3", "worker", None);
         let mut config = create_pd_config();
         config.pd_mode = false; // Set to regular mode
+        config.selector.insert("app".into(), "vllm".into());
 
         let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
         assert_eq!(pod_info.name, "regular-pod");
@@ -1244,13 +1242,7 @@ mod tests {
         let k8s_pod = create_pd_k8s_pod("unknown-pod", "10.0.0.4", "unknown", None);
         let config = create_pd_config();
 
-        let pod_info = PodInfo::from_pod(&k8s_pod, Some(&config)).unwrap();
-        assert_eq!(pod_info.name, "unknown-pod");
-        assert_eq!(pod_info.ip, "10.0.0.4".parse::<IpAddr>().unwrap());
-        assert_eq!(pod_info.status, "Running");
-        assert!(pod_info.is_ready);
-        assert_eq!(pod_info.pod_type, Some(PodType::Regular));
-        assert!(pod_info.bootstrap_port.is_none());
+        assert!(PodInfo::from_pod(&k8s_pod, Some(&config)).is_none());
     }
 
     #[test]
@@ -1585,6 +1577,7 @@ mod tests {
                 pod_info.pod_key(),
                 TrackedPod {
                     worker_url: pod_info.worker_url(port),
+                    bootstrap_port: None,
                     pod_type: pod_info.pod_type.clone(),
                     uid: None,
                 },
@@ -1726,6 +1719,7 @@ mod tests {
                 pod_info.pod_key(),
                 TrackedPod {
                     worker_url: pod_info.worker_url(port),
+                    bootstrap_port: None,
                     pod_type: pod_info.pod_type.clone(),
                     uid: None,
                 },
@@ -1769,6 +1763,7 @@ mod tests {
             pod_info.pod_key(),
             TrackedPod {
                 worker_url: pod_info.worker_url(port),
+                bootstrap_port: None,
                 pod_type: pod_info.pod_type.clone(),
                 uid: None,
             },
@@ -1815,6 +1810,7 @@ mod tests {
             pod_info.pod_key(),
             TrackedPod {
                 worker_url: pod_info.worker_url(port),
+                bootstrap_port: None,
                 pod_type: pod_info.pod_type.clone(),
                 uid: None,
             },
@@ -1893,6 +1889,7 @@ mod tests {
             live_pod.pod_key(),
             TrackedPod {
                 worker_url: live_pod.worker_url(port),
+                bootstrap_port: None,
                 pod_type: live_pod.pod_type.clone(),
                 uid: None,
             },
@@ -1939,6 +1936,7 @@ mod tests {
             "/tracked-vllm-pod".to_string(),
             TrackedPod {
                 worker_url: "http://1.0.0.1:8000".to_string(),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: None,
             },
@@ -2008,6 +2006,7 @@ mod tests {
             prefill_pod_key.clone(),
             TrackedPod {
                 worker_url: "http://10.0.1.1:8000".to_string(),
+                bootstrap_port: None,
                 pod_type: Some(PodType::Prefill),
                 uid: None,
             },
@@ -2067,6 +2066,7 @@ mod tests {
                 pod_a.pod_key(),
                 TrackedPod {
                     worker_url: pod_a.worker_url(port),
+                    bootstrap_port: None,
                     pod_type: pod_a.pod_type.clone(),
                     uid: None,
                 },
@@ -2332,6 +2332,7 @@ mod tests {
                 original_pod.pod_key(),
                 TrackedPod {
                     worker_url: original_pod.worker_url(port),
+                    bootstrap_port: None,
                     pod_type: original_pod.pod_type.clone(),
                     uid: None,
                 },
@@ -2438,6 +2439,7 @@ mod tests {
             pod_key.clone(),
             TrackedPod {
                 worker_url: healthy_pod.worker_url(port),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: None,
             },
@@ -2461,6 +2463,7 @@ mod tests {
             pod_key.clone(),
             TrackedPod {
                 worker_url: healthy_pod.worker_url(port),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: None,
             },
@@ -2587,7 +2590,7 @@ mod tests {
         assert_eq!(info_custom.pod_type, Some(PodType::Prefill));
         assert_eq!(info_custom.bootstrap_port, Some(7777));
 
-        // 3. Pod matching BOTH prefill and decode selectors: Prefill takes precedence
+        // 3. Pod matching BOTH prefill and decode selectors: neither role is safe
         let mut ambig_config = ServiceDiscoveryConfig {
             enabled: true,
             pd_mode: true,
@@ -2611,12 +2614,8 @@ mod tests {
         ambig_labels.insert("tier".to_string(), "llm".to_string());
         ambig_pod.metadata.labels = Some(ambig_labels);
 
-        let info_ambig = PodInfo::from_pod(&ambig_pod, Some(&ambig_config)).unwrap();
-        assert_eq!(
-            info_ambig.pod_type,
-            Some(PodType::Prefill),
-            "Prefill selector check is evaluated first"
-        );
+        assert!(!PodInfo::should_include(&ambig_pod, &ambig_config));
+        assert!(PodInfo::from_pod(&ambig_pod, Some(&ambig_config)).is_none());
     }
 
     #[tokio::test]
@@ -2664,6 +2663,7 @@ mod tests {
                     p.pod_key(),
                     TrackedPod {
                         worker_url: p.worker_url(port),
+                        bootstrap_port: None,
                         pod_type: None,
                         uid: None,
                     },
@@ -2738,6 +2738,7 @@ mod tests {
             pod.pod_key(),
             TrackedPod {
                 worker_url: pod.worker_url(port),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: None,
             },
@@ -2790,6 +2791,7 @@ mod tests {
             ipv6_pod.pod_key(),
             TrackedPod {
                 worker_url: ipv6_pod.worker_url(port),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: None,
             },
@@ -2843,6 +2845,7 @@ mod tests {
             pod.pod_key(),
             TrackedPod {
                 worker_url: original_url.clone(),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: None,
             },
@@ -2951,6 +2954,7 @@ mod tests {
             pod_info.pod_key(),
             TrackedPod {
                 worker_url: pod_info.worker_url(port),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: None,
             },
@@ -3054,6 +3058,7 @@ mod tests {
             pod_key.clone(),
             TrackedPod {
                 worker_url: old_url.clone(),
+                bootstrap_port: None,
                 pod_type: None,
                 uid: Some("uid-111".to_string()),
             },
@@ -3116,6 +3121,7 @@ mod tests {
             pod_key.clone(),
             TrackedPod {
                 worker_url: worker_url.clone(),
+                bootstrap_port: None,
                 pod_type: Some(PodType::Prefill),
                 uid: Some("uid-pd-1".to_string()),
             },
