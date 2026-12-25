@@ -436,8 +436,10 @@ On vLLM versions that support self-describing native offload events, set
 shows the connector configuration. Use synthetic prompts when capturing events
 because their token IDs can reveal input text.
 
-For a controlled cold, GPU and CPU comparison, see the
-[single-worker host credit benchmark](../../tests/python/e2e/perf/router_policy/README.md#single-worker-host-credit-benchmark).
+Use the offline [Tier Credit Calibration tool](../../tests/python/e2e/perf/router_policy/README.md#tier-credit-calibration)
+to find when a CPU restore saves time over recomputation. At equal load,
+test whether changing the host credit selects a faster path on fresh
+inputs. Validate any candidate with representative multi-worker traffic.
 
 ### Reading KV prediction metrics
 

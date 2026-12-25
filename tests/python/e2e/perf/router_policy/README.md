@@ -21,6 +21,66 @@ Workers, the router, and benchmark replay use [`helpers/process.py`](../../../he
 The suite supplies per-case environment overrides; the shared launcher inherits
 the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
+## Tier Credit Calibration
+
+Use the opt-in `scan` command to answer two questions on one idle worker.
+When does reuse save time over recomputing the prefix? Does a different
+credit select a faster path at equal load? This is an offline estimate.
+It excludes live routing, queues, HTTP, event delivery and simultaneous
+workers. Use the AgentBench scenarios separately for workload evaluation.
+
+Run on a single CUDA GPU with vLLM 0.35.0. The example pins a dense FP16
+model, one rank, a 4 GiB GPU KV budget and 4 GiB of CPU offload. Reserve
+additional memory for weights and the runtime. Use a fresh output path.
+
+```bash
+D=tests/python/e2e/perf/router_policy
+CUDA_VISIBLE_DEVICES=0 python "$D/host_credit.py" scan host-scan.jsonl \
+  --model Qwen/Qwen2.5-3B --revision 3aab1f1954e9cc14eb9509a215f9e5ca08227a9b \
+  --lengths 2048 --prefix-tokens 64 128 256 512 1024 1536 \
+  --concurrency 1 --repeats 6 --seed 8130000
+python "$D/host_credit.py" summarize host-scan.jsonl > host-scan.json
+python -m pytest -q tests/python/unit/test_tier_calibration.py
+```
+
+Use `--smoke-only` to stop after the first verified comparison. Save the
+JSONL, command, driver, model revision and hardware together. Replay uses
+only Python's standard library. The first record includes effective GPU
+blocks, block size, bytes per token and the CPU budget. Each burst reports
+its wall time, engine TTFT, first token, observed hit counters and transfer
+bytes and seconds. Throughput is one-token requests per second within
+timed bursts. Overlapping transfer durations are cumulative.
+
+### Reading a scan
+
+- **Crossover.** Inspired by [llm-d's token ladder](https://github.com/llm-d/llm-d/blob/5780cdf22a2a79df2549e39a7b0590136728f0ee/guides/recipes/router/calibration/README.md#calibrating-mincachedtokendelta),
+  sweep exact prefix lengths while holding total input and concurrency
+  fixed. Each prefix must span at least two whole chunks and leave a
+  suffix. A win or loss requires a paired 95% interval for cold minus
+  restore time entirely above or below zero. Report a bracket only with
+  a measured loss, two consecutive wins ending the ladder and no later
+  reversal. No interpolation or extrapolation. See `crossings` for
+  uncertainty, excluded settings and one-sided results.
+- **Fit.** Run cold, GPU and CPU paths on identical IDs in random order
+  with fresh cache namespaces. Reuse the ratio of mean savings below.
+  Resample entire paired bursts 1,000 times. Require at least five rounds
+  and a lower 95% bound above 1 ms for GPU savings. Otherwise report
+  absolute timings only. Clip a stable ratio to [0, 1] for scoring.
+- **Decisions.** `holdout` uses fresh prompts with GPU rivals at roughly
+  25%, 50% and 75% of the tier prefix. At equal load, compare
+  `ceil(input - weight * prefix)` with `input - gpu_prefix`. Split ties
+  evenly for expected regret (excess mean TTFT over the faster path).
+  `boundary` uses separate prompts and an aligned rival inside the two
+  rounded scores. For 1,024 host tokens, weights 0.8 and 0.5 credit 819
+  and 512 tokens. A 656-token GPU rival flips the choice. If no strict
+  split fits, report `no_strict_split`. Never combine these two samples.
+- **Acceptance.** One first-token disagreement anywhere excludes the
+  entire setting. A replay candidate requires a positive lower 95% bound
+  on paired regret reduction over the default on **both** sets and broad
+  regret no worse than weights 0 and 1. Check `reason` and `cpu_credit`.
+  These pointwise intervals are exploratory, especially at six rounds.
+  The tool does not change defaults or produce a global recommendation.
+
 ## Single-worker host credit benchmark
 
 Run [host_credit.py](host_credit.py) separately from the multi-worker replay
