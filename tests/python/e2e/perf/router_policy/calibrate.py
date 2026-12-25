@@ -1,4 +1,4 @@
-"""Plan, run and replay isolated Host and Disk calibration from a source checkout."""
+"""Plan, run and replay isolated tier calibration from a source checkout."""
 
 from __future__ import annotations
 
@@ -7,12 +7,22 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 if __package__:
-    from . import disk_credit, host_credit, tier_profile, tier_replay
+    from . import (
+        disk_credit,
+        external_credit,
+        host_credit,
+        tier_profile,
+        tier_replay,
+        tier_report,
+    )
 else:
     import disk_credit
+    import external_credit
+    import tier_report
     import host_credit
     import tier_profile
     import tier_replay
@@ -59,6 +69,10 @@ def resolve(args):
         if scenarios:
             row.update(name=scenarios[i]["name"], weight=scenarios[i]["weight"])
         matrix.append(row)
+    if (profile["offloading"]["backend"] == "mooncake") != (
+        "external" in args.tiers
+    ) or ("external" in args.tiers and len(args.tiers) != 1):
+        raise ValueError("use a dedicated Mooncake profile with --tiers external")
     if len(set(args.tiers)) != len(args.tiers):
         raise ValueError("duplicate tier")
     # Smoke is a singleton. Each measured round runs three timed paths.
@@ -89,7 +103,7 @@ def resolve(args):
 
 def shared_memory(profile, *, launching, workers=1):
     """Check the configured budget before model loading, without resizing it."""
-    if not Path("/dev/shm").is_dir():
+    if profile["offloading"]["backend"] != "native" or not Path("/dev/shm").is_dir():
         return
     free = shutil.disk_usage("/dev/shm").free
     requested = profile["offloading"]["cpu_kv_bytes"] * workers
@@ -126,6 +140,7 @@ def run(args, plan):
             cmd.extend(["--root", args.root])
         if args.smoke_only:
             cmd.append("--smoke-only")
+        cmd.extend(["--export", args.out / tier])
         subprocess.run(cmd, check=True)
 
 
@@ -134,7 +149,9 @@ def read_capture(path, mix=None):
         header = json.loads(f.readline())
         if "deployment" not in header:
             raise ValueError("use the original summarize command for legacy captures")
-        reader = {"cpu": host_credit, "disk": disk_credit}[header["tier"]]
+        reader = {"cpu": host_credit, "disk": disk_credit, "external": external_credit}[
+            header["tier"]
+        ]
         f.seek(0)
         if mix is None:
             return reader.summarize(map(json.loads, f))
@@ -163,6 +180,8 @@ def read_capture(path, mix=None):
         row.pop("request_fraction", None)
     report["analysis_mix"] = mix
     tier_profile.traffic_summary(report, groups, rows=[rows[c] for c in cells])
+    if report["schema"] == host_credit.cal.STRATIFIED:
+        tier_report.enrich(report)
     return report
 
 
@@ -176,7 +195,7 @@ def main():
             "--workload", type=Path, help="replace the workload with a JSON file"
         )
         sub.add_argument(
-            "--tiers", nargs="+", choices=("host", "disk"), default=["host"]
+            "--tiers", nargs="+", choices=("host", "disk", "external"), default=["host"]
         )
         sub.add_argument("--input-lengths", nargs="+", type=int)
         prefixes = sub.add_mutually_exclusive_group()
@@ -189,17 +208,38 @@ def main():
         if name == "run":
             sub.add_argument("--out", type=Path, required=True)
             sub.add_argument("--root", type=Path, help="disk scratch parent")
+    sub = commands.add_parser(
+        "storage-check", help="probe a scratch mount without loading a model"
+    )
+    sub.add_argument("--root", required=True, type=Path)
     sub = commands.add_parser("report")
     sub.add_argument("capture", type=Path)
     sub.add_argument("--json", action="store_true")
     sub.add_argument(
         "--mix", type=Path, help="reweight measured cells with a scenarios-only JSON"
     )
+    sub.add_argument(
+        "--out", type=Path, help="create a portable report directory from this capture"
+    )
     tier_replay.add_options(commands)
     args = parser.parse_args()
     try:
+        if args.command == "storage-check":
+            with tempfile.TemporaryDirectory(dir=args.root) as tmp:
+                result = disk_credit.disk_io.preflight(Path(tmp))
+            print(
+                json.dumps(
+                    dict(mount=result, status="functional_only", disk_credit=None),
+                    indent=2,
+                )
+            )
+            return
         if args.command == "replay":
             report = read_capture(args.capture)
+            if report["tier"] == "external":
+                raise ValueError(
+                    "AgentBench launcher supports only native Host and Disk workers"
+                )
             if args.execute:
                 shared_memory(
                     report["deployment"], launching=True, workers=args.workers
@@ -207,6 +247,8 @@ def main():
             return tier_replay.prepare(report, args)
         if args.command == "report":
             report = read_capture(args.capture, load(args.mix) if args.mix else None)
+            if args.out:
+                tier_report.export(args.capture, report, args.out)
             print(
                 json.dumps(report, indent=2, allow_nan=False)
                 if args.json

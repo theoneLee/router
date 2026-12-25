@@ -1,9 +1,9 @@
-# Calibrate a local KV credit
+# Calibrate a KV tier credit
 
 Use this procedure to decide whether a different credit deserves multi-worker
 replay. Run it on an **idle, isolated worker** with the same accelerator,
 CPU, memory placement and software as the deployment. The probe creates an
-in-process engine and resets its caches between paths. It has no serving
+in-process engine and isolates its caches between paths. It has no serving
 endpoint or discovery client. Never run it inside a production process or
 share a busy GPU with it.
 
@@ -139,7 +139,8 @@ startup metrics. Match the resulting block count, not the percentage of VRAM.
 The [existing launcher](stack_launcher.py) uses the same byte units for
 `per_worker.kv_cache_memory_bytes` and `per_worker.cpu_kv_bytes`.
 
-The v1 profile requires native offloading, single rank, dense full attention,
+The Host and Disk profiles use native offloading. All three tiers require
+single rank, dense full attention,
 16-token blocks, FP16 weights and KV, eager execution, prefix caching and
 chunked prefill. Other block sizes, BF16, FP8, graphs, hybrid models,
 multi-GPU workers and arbitrary engine flags are outside this profile.
@@ -193,24 +194,218 @@ PYTHON
 CUDA_VISIBLE_DEVICES=0 python "$D/host_credit.py" scan matched-host.jsonl --profile matched.json
 ```
 
+## Verify evidence before testing a flag
+
+A full profile run writes one directory per tier under the output path.
+Keep the original JSONL and the resolved deployment. Use the following
+command on a CPU to rebuild a portable bundle from a complete capture.
+
+```bash
+python3 "$D/calibrate.py" report study/host.jsonl --out host-review
+cat host-review/report.md
+```
+
+- `samples.jsonl` preserves the header and every timed burst, including failures.
+  The SHA-256 digest in `report.json` identifies the input.
+- `samples.csv` has one row per timed request. Transfer bytes and timings
+  prefixed with `burst_` repeat on all requests in the burst. Count them
+  once per (seed, path). Missing storage accounting stays empty.
+- `report.json` includes the curve, mean and p95 TTFT, requests per second,
+  transfer measurements and decision samples. `report.md` is the review
+  summary. `deployment.json` and the repeat command describe the resolved
+  settings. Use the matching code revision and an empty output path.
+- The worker endpoint is the isolated in-process engine. The metrics
+  endpoints are its metrics API and its process-local Prometheus registry.
+  These bindings are fixed and recorded. Do not supply a production URL.
+  A Mooncake profile supplies separate cache service endpoints.
+
+For each input length and burst size, compare **identical prompt IDs** in
+random order, using distinct cache namespaces. Cold means an uncached
+prefill on an initialized engine. All paths generate exactly one token.
+Any first-token mismatch invalidates the entire cell. A missing or reused
+prompt digest rejects a v2 capture.
+
+The raw credit estimate is
+`(mean_cold_ms - mean_tier_ms) / (mean_cold_ms - mean_gpu_ms)`.
+It can be negative or exceed one. Use the unclipped value for analysis.
+The decision check clips to [0, 1]. Interpret p25, p50 and p75 only on the
+observed winning tail at a fixed input length and concurrency. These are
+empirical quantiles across tested prefixes, weighted by request share when
+available. They are separate from the paired bootstrap intervals on a
+single point. A measured loss followed by at least two sustained wins can
+bracket a crossover. An all-win ladder has no measured lower bound. A
+missing ratio inside the winning tail suppresses its quantiles. If *every*
+tested point is confidently slower, with at least two points and stable
+GPU references, try zero as a replay control. An inconclusive point
+cannot justify that inference. Keep the current value on serving workers.
+
+Version 2 uses independent prompt seeds for three sets.
+
+1. Fit on matched prefixes at each grid point.
+2. For ordinary alternatives, split all valid GPU block counts at this
+   input length into equal-mass strata. Take one midpoint per stratum,
+   with as many strata as repetitions. The grid is independent of the fit.
+3. For disagreement tests, repeat the stratification strictly between the
+   rounded scores. Do not use ties. If the interval contains one aligned
+   GPU prefix, repeat it with fresh prompts. An empty interval yields no
+   split. A change rate close to 100% is expected by construction here.
+   It does not predict the share of production decisions that will change.
+
+For each set, `changed_decision_rate` counts strict flips divided by all
+bursts. Ties get half a vote when calculating excess TTFT, the chosen
+path's mean latency minus the faster alternative's mean latency per burst.
+The report compares current and candidate excess separately. A replay
+candidate must pass both sets. V1 files retain their original quartile
+rivals and single midpoint, labeled `legacy_quartiles_and_midpoint` in
+the bundle. Reprocessing cannot create new holdout observations. A new
+GPU run from an old profile uses the v2 schedule. To reproduce a historical
+report exactly, use its original JSONL with the offline reader.
+
+### Check the disk mount before reserving a GPU
+
+In the pinned vLLM environment on the target Linux host, use a scratch
+directory on the intended filesystem.
+
+```bash
+mkdir -p kv-scratch
+python "$D/calibrate.py" storage-check --root kv-scratch
+```
+
+The probe uses vLLM's filesystem I/O implementation and a new 4 MiB
+payload. Inspect post-eviction, buffered-hot and, when supported,
+direct-read counters. On ext4 a typical result in bytes is 4194304 / 0 /
+4194304. Some memory filesystems accept direct I/O with zero storage
+reads. The probe alone is always functional evidence. A full run must
+also validate actual readers, promotion and GPU transfer on every trial.
+
+## External calibration with Mooncake Store
+
+Use **an isolated, disposable test cluster**. This path uses the native
+vLLM 0.35.0 `MooncakeStoreConnector` with a zero-capacity TCP client and
+a single memory owner. The [example](profiles/external.json) is loopback
+for functional testing. Install `mooncake-transfer-engine-non-cuda==0.3.14`
+on CPU-only hosts, or `mooncake-transfer-engine==0.3.14` alongside the
+pinned vLLM package on the GPU host. Use only one Mooncake build per
+environment. Run commands from the checkout root in separate shells.
+
+Test the native import before starting an engine. On the CUDA 13 T4
+image, this Mooncake wheel needed the CUDA 12 runtime as well. If the
+import reports missing `libcudart.so.12`, install the runtime in a private
+directory and scope the library path to your test shells.
+
+```bash
+python -c 'from mooncake.store import MooncakeDistributedStore'
+# Only for the missing CUDA 12 runtime error
+python -m pip install --target ./mc-runtime --no-deps nvidia-cuda-runtime-cu12==12.9.79
+export LD_LIBRARY_PATH="$PWD/mc-runtime/nvidia/cuda_runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+python -c 'from mooncake.store import MooncakeDistributedStore'
+```
+
+First start a test master on the cache host with its own ports. Keep it
+on a private test network. Use a fresh run ID and update cache IP, worker
+IP, RPC and metadata ports consistently in the profile on both machines.
+
+```bash
+CACHE_IP=127.0.0.1
+mooncake_master --rpc_address="$CACHE_IP" --rpc_port=50051 \
+  --metrics_host=127.0.0.1 --metrics_port=9003 --enable_http_metadata_server=true \
+  --http_metadata_server_host="$CACHE_IP" --http_metadata_server_port=18080
+```
+
+In a second shell on that host, start the memory owner. It publishes an
+owner marker and removes it on normal exit. Choose a lifetime covering
+model startup and the entire run. The owner must stay alive.
+
+```bash
+D=tests/python/e2e/perf/router_policy
+python "$D/external_store.py" serve --profile "$D/profiles/external.json" --seconds 1800
+```
+
+On the inference host, verify independent client visibility, the owner
+endpoint, a byte-for-byte read, a registered multi-buffer read and removal
+of a unique 1 MiB key. This command needs no GPU.
+
+```bash
+D=tests/python/e2e/perf/router_policy
+P="$D/profiles/external.json"
+python "$D/external_store.py" probe --profile "$P"
+python "$D/calibrate.py" check --profile "$P" --tiers external
+```
+
+A protocol probe never estimates a credit. On an isolated GPU host use
+the following command to attempt actual inference. Start with
+`--smoke-only` and a separate output path if needed.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python "$D/calibrate.py" run --profile "$P" --tiers external --out remote-study
+```
+
+Only the local engine prefix cache is reset. Each path uses a fresh
+namespace. Never invoke a connector-wide reset on a shared cache.
+Stop the dedicated owner and master after the run to discard test KV.
+
+The reader requires actual matched Store keys, a single memory replica
+on the declared owner, exact byte counts returned into the registered
+buffers, output agreement and receiver queue observations. It checks
+distinct non-loopback addresses and different Linux boot identifiers.
+Same-host runs stop after functional verification. The connector's
+`network_seconds` includes the synchronous Store call through GPU delivery.
+It overlaps the reported load time. Do not add the two or treat the call
+as pure wire latency. Queue time measures the local receive queue only.
+
+Cross-node GPU results still need independent validation. The existing
+AgentBench launcher covers Host and Disk. External deployments must also
+demonstrate that Router sees the intended shared tier and changes
+dispatch before any manual rollout.
+
 ## Read the result
 
 The JSONL header holds the requested `deployment`, measured `effective`
-settings, GPU blocks, CPU chunks and bytes per chunk. Compare them with your
+settings and GPU blocks. Native profiles also record CPU chunks and
+bytes per chunk. Compare them with your
 worker before interpreting timings. Keep the raw file, its `.json` summary,
 `.txt` report and driver and hardware details together. The offline reader
 rechecks the schedule and counters using only the Python standard library.
 
-Example interpretation from a prior T4 scan with 2048 input tokens,
-1024 cached tokens and one request follows.
+### Worked example
 
-```text
---kv-penalty-host | default 0.8 | current 0.8
-Ratio 0.9999
-holdout  | flips 0/6 | gain 0.00 ms
-boundary | flips 6/6 | gain 64.76 ms (95% CI 58.20 to 70.91)
-KEEP_CURRENT | No strict choice changes in the general holdout.
+Use the [second deployment](profiles/deployment.json) with the explicit
+4 GiB CPU KV override in `standard.json` from the quick start. Run from
+the repository root on an isolated GPU.
+
+```bash
+D=tests/python/e2e/perf/router_policy
+CUDA_VISIBLE_DEVICES=0 python "$D/calibrate.py" run --profile standard.json \
+  --input-lengths 1536 --prefix-tokens 512 768 1024 --concurrency 1 2 \
+  --repeats 6 --seed 4933000 --tiers host --out host-study
+cat host-study/host/report.md
 ```
+
+On one T4 with Qwen2.5-0.5B, 1,024 cached tokens at concurrency one
+gave mean TTFTs of 221.34 ms cold, 116.75 ms on GPU and 122.18 ms on
+Host. The fitted ratio was 0.9481. The configured value was 0.6.
+The two independent checks explain the `KEEP_CURRENT` result.
+
+| GPU alternatives | Strict changes | Current excess TTFT | Candidate excess TTFT | Gain, paired 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed grid | 2/6 | 11.76 ms | 0.00 ms | [0.00, 28.09] ms |
+| Strict disagreement | 6/6 | 36.53 ms | 0.00 ms | [22.62, 49.22] ms |
+
+The fixed-grid interval includes zero. Six bursts are useful for a
+first pass. With few changed choices, increase `--repeats` and use
+a new seed before drawing conclusions. At concurrency two the raw
+ratios exceeded one. The measurement includes scheduling and batching.
+Inspect the three paths separately before interpreting an out-of-range
+ratio. It does not measure relative memory bandwidth.
+
+A 24-round follow-up using only the same 1,024-token prefix at
+concurrency one (`--seed 7140000`) illustrates the control check.
+The new estimate was 0.9667 and changed 5/24 ordinary choices. Mean
+excess fell from 7.35 ms to 0.24 ms, with a paired gain interval of
+[1.61, 13.60] ms. However, zero credit gave 43.11 ms excess and full
+credit gave 0.00 ms. The candidate lost to one of these controls, so
+it stayed at `KEEP_CURRENT`. The full-credit control is a diagnostic.
+It does not establish a deployable optimum.
 
 A large fitted ratio alone does not establish better choices. The tool tests
 fresh general holdouts and fresh cases near the score boundary separately.
@@ -308,6 +503,9 @@ one are controls. Score ties use half shares for expected regret and never
 count as strict changes. Shares weight the mean burst outcomes with the
 declared request fractions. An unmeasured cell is an error. An invalid cell
 suppresses the aggregate instead of shifting its weight to other scenarios.
+
+With `report --mix ... --out ...`, the bundle also includes `mix.json`
+and the command for applying the same mix after a rerun.
 
 These are descriptive estimates from ordinary synthetic holdouts used for
 screening. They omit queueing and reuse the observed samples. The mix keeps

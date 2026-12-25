@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import platform
 import json
 import math
 import os
@@ -57,6 +59,8 @@ def validate(batch, *, offload_mode="cpu"):
             raise ValueError(f"{mode} cached token mismatch or preemption")
         if source.keys() & row.keys() and not source.items() <= row.items():
             raise ValueError(f"{mode} prefill source mismatch")
+        if type(row["token"]) is not int or row["token"] < 0:
+            raise ValueError("missing or invalid first token")
         if not math.isfinite(row["ttft"]) or row["ttft"] <= 0:
             raise ValueError("invalid first-token latency")
 
@@ -233,12 +237,16 @@ def create_worker(args, **connector_options):
             enforce_eager=True,
         )
     )
+    external = deployment and deployment["offloading"]["backend"] == "mooncake"
+    connector = "MooncakeStoreConnector" if external else "OffloadingConnector"
     llm = vllm.LLM(
         **options,
         kv_transfer_config={
-            "kv_connector": "OffloadingConnector",
+            "kv_connector": connector,
             "kv_role": "kv_both",
-            "kv_connector_extra_config": {
+            "kv_connector_extra_config": {}
+            if external
+            else {
                 "blocks_per_chunk": args.blocks_per_chunk,
                 **connector_options,
             },
@@ -247,8 +255,8 @@ def create_worker(args, **connector_options):
         disable_log_stats=False,
     )
     config = llm.llm_engine.vllm_config
-    if config.kv_transfer_config.kv_connector != "OffloadingConnector":
-        raise ValueError("expected native OffloadingConnector")
+    if config.kv_transfer_config.kv_connector != connector:
+        raise ValueError(f"expected {connector}")
     model = config.model_config
     parallel = config.parallel_config
     # Dense full attention, FP16, single rank. Two tensors (K, V), two bytes each.
@@ -271,8 +279,23 @@ def create_worker(args, **connector_options):
     if deployment:
         from vllm.distributed.kv_transfer.kv_transfer_state import get_kv_transfer_group
 
-        spec = get_kv_transfer_group().connector_worker.spec
-        tier = "disk" if "secondary_tiers" in connector_options else "cpu"
+        spec = connector if external else get_kv_transfer_group().connector_worker.spec
+        tier = (
+            "external"
+            if external
+            else "disk"
+            if "secondary_tiers" in connector_options
+            else "cpu"
+        )
+        profile["environment"] = dict(
+            python=platform.python_version(),
+            os=platform.platform(),
+            torch=str(torch.__version__),
+            cuda=torch.version.cuda,
+            gpu_bytes=torch.cuda.get_device_properties(0).total_memory,
+            worker="in_process",
+            metrics="engine_and_prometheus_registry",
+        )
         profile["deployment"] = deployment
         profile["effective"] = operator.readback(
             config, spec, deployment, args.cells, tier
@@ -332,6 +355,10 @@ def measure_host(llm, sampling, profile, prompts, mode, prefix, salt):
 
 
 def timed_burst(llm, sampling, profile, inputs, mode, prefix, salt):
+    prompts = [p["prompt_token_ids"] for p in inputs]
+    digest = hashlib.sha256(
+        json.dumps(prompts, separators=(",", ":")).encode()
+    ).hexdigest()
     before = snapshot(llm)
     start = time.perf_counter()
     outputs = llm.generate(inputs, sampling, use_tqdm=False)
@@ -341,6 +368,7 @@ def timed_burst(llm, sampling, profile, inputs, mode, prefix, salt):
         mode=mode,
         prefix=prefix,
         length=len(inputs[0]["prompt_token_ids"]),
+        prompt_digest=digest,
         concurrency=len(inputs),
         kv_bpt=profile["kv_bpt"],
         blocks_per_chunk=profile["blocks_per_chunk"],
@@ -363,13 +391,13 @@ def scan_worker():
 
 def capture(args, llm, profile, tier, default, check, path):
     profile.update(
-        schema=cal.SCHEMA,
+        schema=cal.STRATIFIED if "deployment" in profile else cal.SCHEMA,
         tier=tier,
         seed=getattr(args, "seed", 0),
         cells=args.cells,
         smoke_only=args.smoke_only,
         gpu_blocks=llm.llm_engine.vllm_config.cache_config.num_gpu_blocks,
-        cpu_budget_bytes=profile["effective"]["offloading"]["cpu_kv_bytes"]
+        cpu_budget_bytes=profile["effective"]["offloading"].get("cpu_kv_bytes", 0)
         if "deployment" in profile
         else 4 * 2**30,
         dtype="float16",
@@ -392,7 +420,7 @@ def capture(args, llm, profile, tier, default, check, path):
                 prompts,
                 mode,
                 rival if mode == "gpu" else prefix,
-                f"{tier}-{seed}-{mode}",
+                f"{profile.get('namespace', '')}{tier}-{seed}-{mode}",
             )
         return dict(phase=phase, round=rep, seed=seed, paths=paths)
 
@@ -417,6 +445,7 @@ def scan_options(commands):
     )
     run.add_argument("path", type=Path)
     run.add_argument("--profile", type=Path, help="versioned deployment JSON")
+    run.add_argument("--export", type=Path, help="write a portable calibration report")
     run.add_argument(
         "--preflight",
         action="store_true",

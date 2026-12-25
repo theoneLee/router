@@ -9,6 +9,7 @@ from itertools import product
 from statistics import fmean
 
 SCHEMA = "tier-credit-v1"
+STRATIFIED = "tier-credit-v2"
 BLOCK_SIZE = 16
 
 
@@ -77,7 +78,13 @@ def credited(length, prefix, weight):
     return length - math.ceil(length - weight * prefix)
 
 
-def boundary(cell, weight, default, chunk):
+def stratified(first, last, step, rep, count):
+    """Midpoints of equal-mass strata over the inclusive aligned grid."""
+    levels = (last - first) // step + 1
+    return first + step * ((2 * rep + 1) * levels // (2 * count))
+
+
+def boundary(cell, weight, default, chunk, rep=None, count=None):
     """An aligned GPU rival strictly between scores. Exclude all ties."""
     length, prefix, _ = cell
     low, high = sorted(credited(length, prefix, w) for w in (weight, default))
@@ -85,6 +92,8 @@ def boundary(cell, weight, default, chunk):
     last = (high - 1) // chunk * chunk
     if first > last:
         return None
+    if rep is not None:
+        return stratified(first, last, chunk, rep, count)
     return first + (last - first) // (2 * chunk) * chunk
 
 
@@ -192,7 +201,13 @@ def schedule(profile):
         for rep in range(profile["repeats"]):
             for length, prefix, size in profile["cells"]:
                 rival = prefix
-                if phase == "holdout":
+                if phase == "holdout" and profile.get("schema") == STRATIFIED:
+                    # Every tier prefix at this input length sees exactly the
+                    # same rival distribution, independent of the fitted credit.
+                    rival = stratified(
+                        chunk, length - 1, chunk, rep, profile["repeats"]
+                    )
+                elif phase == "holdout":
                     fraction = (0.25, 0.5, 0.75)[rep % 3]
                     rival = max(chunk, int(prefix * fraction) // chunk * chunk)
                 yield (phase, rep + 1, length, prefix, size, rival)
@@ -205,15 +220,22 @@ def plans(profile, groups, tier, default):
     chunk = gpu_step(profile)
     for cell, phases in groups.items():
         matrix = phases["matrix"]
-        if any(map(mismatches, matrix)):
+        if any(map(mismatches, matrix)) or (
+            profile.get("schema") == STRATIFIED
+            and any(map(mismatches, phases["holdout"]))
+        ):
             continue
         ratio = savings(matrix, tier)["savings_ratio"]
         if ratio is None:
             continue
-        rival = boundary(cell, min(1, max(0, ratio)), default, chunk)
-        if rival is not None:
-            for rep in range(profile["repeats"]):
-                yield ("boundary", rep + 1, *cell, rival)
+        for rep in range(profile["repeats"]):
+            sampling = (
+                (rep, profile["repeats"]) if profile["schema"] == STRATIFIED else ()
+            )
+            rival = boundary(cell, min(1, max(0, ratio)), default, chunk, *sampling)
+            if rival is None:
+                break
+            yield ("boundary", rep + 1, *cell, rival)
 
 
 def cell_summary(cell, groups, tier, default, scan):
@@ -306,7 +328,9 @@ def run(profile, tier, default, check, source, groups):
     """Share the stop conditions and adaptive schedule between capture and replay."""
     if not profile or not profile["cells"] or profile["repeats"] < 1:
         raise ValueError("empty run")
-    if "schema" in profile and (profile["schema"] != SCHEMA or profile["tier"] != tier):
+    if "schema" in profile and (
+        profile["schema"] not in (SCHEMA, STRATIFIED) or profile["tier"] != tier
+    ):
         raise ValueError("incompatible capture")
     # Random(-n) and Random(n) generate identical prompts.
     if profile.get("seed", 0) < 0:
@@ -319,12 +343,26 @@ def run(profile, tier, default, check, source, groups):
     if profile["num_cells"] != len(groups) or profile["vllm"].split("+")[0] != "0.35.0":
         raise ValueError("inconsistent run metadata")
     salts = set()
+    prompt_sets = set()
     for seed, plan in enumerate(
         plans(profile, groups, tier, default), profile.get("seed", 0)
     ):
         trial = source(seed, plan)
         if trial is None or trial["seed"] != seed:
             raise ValueError("incomplete or duplicate rounds")
+        if profile.get("schema") == STRATIFIED:
+            digests = {b.get("prompt_digest") for b in trial["paths"].values()}
+            if len(digests) != 1:
+                raise ValueError("paths used different prompts")
+            digest = digests.pop()
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+                or digest in prompt_sets
+            ):
+                raise ValueError("missing or repeated prompt digest")
+            prompt_sets.add(digest)
         for batch in trial["paths"].values():
             if not batch["salt"] or batch["salt"] in salts:
                 raise ValueError("reused cache namespace")

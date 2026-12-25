@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import math
 from decimal import Decimal
 from argparse import Namespace
@@ -29,8 +30,12 @@ LIMITS = (
     "max_num_batched_tokens",
     "kv_cache_memory_bytes",
 )
-FLAGS = {"cpu": "host", "disk": "disk"}
-SPECS = {"cpu": "CPUOffloadingSpec", "disk": "TieringOffloadingSpec"}
+FLAGS = {"cpu": "host", "disk": "disk", "external": "external"}
+SPECS = {
+    "cpu": "CPUOffloadingSpec",
+    "disk": "TieringOffloadingSpec",
+    "external": "MooncakeStoreConnector",
+}
 
 
 def fields(data, required, optional=()):
@@ -110,7 +115,41 @@ def plan(data):
         raise ValueError(f"expected {SCHEMA}")
     engine, off, load = data["engine"], data["offloading"], data["workload"]
     fields(engine, (*FIXED, *LIMITS, "model", "revision"))
-    fields(off, ("cpu_kv_bytes", "blocks_per_chunk", "backend"))
+    external = off.get("backend") == "mooncake"
+    if external:
+        fields(
+            off,
+            (
+                "backend",
+                "blocks_per_chunk",
+                "cache_ip",
+                "worker_ip",
+                "rpc_port",
+                "metadata_port",
+                "segment_bytes",
+                "buffer_bytes",
+                "run_id",
+            ),
+        )
+        for name in ("worker_ip", "cache_ip"):
+            ipaddress.IPv4Address(off[name])
+        for name in ("rpc_port", "metadata_port", "segment_bytes", "buffer_bytes"):
+            positive(name, off[name])
+        if (
+            max(off["rpc_port"], off["metadata_port"]) > 65535
+            or off["rpc_port"] == off["metadata_port"]
+        ):
+            raise ValueError("invalid or duplicate Store ports")
+        if (
+            not isinstance(off["run_id"], str)
+            or not off["run_id"].isalnum()
+            or off["blocks_per_chunk"] != 1
+        ):
+            raise ValueError(
+                "provide an alphanumeric run_id and one block per Mooncake chunk"
+            )
+    else:
+        fields(off, ("cpu_kv_bytes", "blocks_per_chunk", "backend"))
     if "scenarios" in load:
         fields(load, ("scenarios", "repeats", "seed"))
     else:
@@ -119,7 +158,10 @@ def plan(data):
             ("input_lengths", "concurrency", "repeats", "seed"),
             ("prefix_tokens", "hit_ratios"),
         )
-    fields(data["router"], ("host_credit", "disk_credit"))
+    fields(
+        data["router"],
+        ("external_credit",) if external else ("host_credit", "disk_credit"),
+    )
     for key, expected in FIXED.items():
         if type(engine[key]) is not type(expected) or engine[key] != expected:
             raise ValueError(f"unsupported {key}, expected {expected}")
@@ -128,9 +170,11 @@ def plan(data):
             raise ValueError(f"provide a nonempty {key}")
     for key in LIMITS:
         positive(key, engine[key])
-    if off["backend"] != "native":
+    if not external and off["backend"] != "native":
         raise ValueError("only the native offloading backend is supported")
-    for key in ("blocks_per_chunk", "cpu_kv_bytes"):
+    for key in (
+        ("blocks_per_chunk",) if external else ("blocks_per_chunk", "cpu_kv_bytes")
+    ):
         positive(key, off[key])
     for key, value in data["router"].items():
         if type(value) not in (int, float) or not 0 <= value <= 1:
@@ -182,6 +226,8 @@ def grid_cells(grid, engine, off, load):
 
 def engine_args(data):
     off = data["offloading"]
+    if off["backend"] == "mooncake":
+        return dict(data["engine"])
     return dict(
         **data["engine"],
         kv_offloading_size=off["cpu_kv_bytes"] / 2**30,
@@ -202,7 +248,7 @@ def readback(config, spec, deployment, cells, tier):
     ):
         raise ValueError("expected dense full attention with FP16 KV")
     expected_spec = SPECS[tier]
-    if type(spec).__name__ != expected_spec:
+    if (spec if tier == "external" else type(spec).__name__) != expected_spec:
         raise ValueError(f"expected {expected_spec}")
     engine = dict(
         model=model.model,
@@ -218,10 +264,14 @@ def readback(config, spec, deployment, cells, tier):
         max_num_batched_tokens=sched.max_num_batched_tokens,
         enable_chunked_prefill=sched.enable_chunked_prefill,
     )
-    off = dict(
-        backend=cache.kv_offloading_backend,
-        cpu_kv_bytes=int(spec.extra_config["cpu_bytes_to_use"]),
-        blocks_per_chunk=spec.blocks_per_chunk,
+    off = (
+        deployment["offloading"]
+        if tier == "external"
+        else dict(
+            backend=cache.kv_offloading_backend,
+            cpu_kv_bytes=int(spec.extra_config["cpu_bytes_to_use"]),
+            blocks_per_chunk=spec.blocks_per_chunk,
+        )
     )
     for section, actual in (("engine", engine), ("offloading", off)):
         for key, value in actual.items():
@@ -235,6 +285,10 @@ def readback(config, spec, deployment, cells, tier):
         for n, _, c in cells
     ):
         raise ValueError("burst exceeds effective GPU block capacity")
+    if tier == "external":
+        return dict(
+            engine=engine, offloading=off, spec=expected_spec, gpu_blocks=gpu_blocks
+        )
     if any(
         p * c > spec.num_chunks * spec.blocks_per_chunk * cal.BLOCK_SIZE
         for _, p, c in cells
@@ -297,6 +351,8 @@ def check_capture(profile, tier):
     """Verify the persisted plan before regenerating any adaptive trials."""
     data = profile["deployment"]
     load = data["workload"]
+    if (tier == "external") != (data["offloading"]["backend"] == "mooncake"):
+        raise ValueError("wrong backend for tier")
     actual = profile["effective"]
     if (
         plan(data) != [tuple(cell) for cell in profile["cells"]]
@@ -307,12 +363,35 @@ def check_capture(profile, tier):
         )
         or actual["spec"] != SPECS[tier]
         or actual["gpu_blocks"] != profile["gpu_blocks"]
-        or data["offloading"]["cpu_kv_bytes"] != profile["cpu_budget_bytes"]
+        or data["offloading"].get("cpu_kv_bytes", 0) != profile["cpu_budget_bytes"]
         or data["offloading"]["blocks_per_chunk"] != profile["blocks_per_chunk"]
         or load["seed"] != profile["seed"]
         or load["repeats"] != profile["repeats"]
     ):
         raise ValueError("capture differs from deployment")
+    if profile["schema"] == cal.STRATIFIED:
+        block = profile["kv_bpt"] * cal.BLOCK_SIZE
+        positive("kv_bpt", profile["kv_bpt"])
+        if not profile.get("hardware") or not profile.get("environment"):
+            raise ValueError("missing worker environment")
+        if not 0 < profile["gpu_blocks"] <= data["engine"][
+            "kv_cache_memory_bytes"
+        ] // block or any(
+            math.ceil(n / cal.BLOCK_SIZE) * c >= profile["gpu_blocks"]
+            for n, _, c in profile["cells"]
+        ):
+            raise ValueError("inconsistent GPU capacity")
+        if tier != "external":
+            chunk = block * profile["blocks_per_chunk"]
+            if (
+                actual["cpu_chunk_bytes"] != chunk
+                or actual["cpu_chunks"] != profile["cpu_budget_bytes"] // chunk
+                or any(
+                    p * c * profile["kv_bpt"] > actual["cpu_chunks"] * chunk
+                    for _, p, c in profile["cells"]
+                )
+            ):
+                raise ValueError("inconsistent CPU capacity")
     return data["router"][FLAGS[tier] + "_credit"]
 
 
@@ -399,6 +478,12 @@ def summarize(records, tier, default, check, **kwargs):
                 section = row[phase]
                 section["current"] = section.pop("default")
         row["action"], row["explanation"] = recommendation(row)
+    if report.get("schema") == cal.STRATIFIED:
+        if __package__:
+            from . import tier_report
+        else:
+            import tier_report
+        tier_report.enrich(report)
     return report
 
 
@@ -446,6 +531,8 @@ def describe(report):
         lines.append(
             "No estimate. Smoke check only."
             if report["status"] == "smoke_passed"
+            else "Cross-node reuse unverified. Functional evidence only."
+            if tier == "external"
             else "Storage reads unverified. Functional evidence only."
         )
     if "traffic" in report:
@@ -494,8 +581,12 @@ def describe(report):
     return "\n".join(lines) + "\n"
 
 
-def execute(args, producer, reader):
+def execute(args, producer, reader, *, backend="native"):
     configure(args)
+    if args.profile and args.deployment["offloading"]["backend"] != backend:
+        raise ValueError(f"expected a {backend} offload profile")
+    if args.export and (not args.profile or args.export.exists()):
+        raise ValueError("export requires a profile and a fresh directory")
     if args.preflight:
         print(json.dumps(dict(deployment=args.deployment, cells=args.cells), indent=2))
         return
@@ -507,6 +598,12 @@ def execute(args, producer, reader):
             print(json.dumps(record, allow_nan=False), file=out, flush=True)
     with args.path.open(encoding="utf-8") as src:
         summary = reader(map(json.loads, src))
+    if args.export:
+        if __package__:
+            from . import tier_report
+        else:
+            import tier_report
+        tier_report.export(args.path, summary, args.export)
     result = json.dumps(summary, indent=2, allow_nan=False)
     if not args.profile:
         print(result)

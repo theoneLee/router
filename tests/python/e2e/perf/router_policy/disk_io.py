@@ -48,22 +48,37 @@ def preflight(root):
     path = root / "probe"
     direct = io.probe_o_direct(str(root))
     data = os.urandom(size)
+    controls = {}
     with mmap.mmap(-1, size) as buf, memoryview(buf) as view:
         buf[:] = data
-        args = ([str(path)], view, [0], size, direct)
-        io.batch_store_block(*args)
-        prepare([path], direct)
-        buf[:] = bytes(size)
-        reads = []
-        for _ in range(1 if direct else 2):
+        io.batch_store_block([str(path)], view, [0], size, direct)
+        prepare([path], False)
+        for mode in (
+            ["buffered_cold", "buffered_hot", "direct"]
+            if direct
+            else ["buffered_cold", "buffered_hot"]
+        ):
+            buf[:] = bytes(size)
             before = read_bytes()
-            io.batch_load_block(*args)
+            start = time.perf_counter_ns()
+            io.batch_load_block([str(path)], view, [0], size, mode == "direct")
+            elapsed = time.perf_counter_ns() - start
             after = read_bytes()
             if buf[:] != data:
                 raise ValueError("fs preflight content mismatch")
-            reads.append(None if before is None or after is None else after - before)
+            controls[mode] = dict(
+                read_bytes=None if before is None or after is None else after - before,
+                elapsed_ns=elapsed,
+            )
     path.unlink()
-    return dict(**mount_info(root), direct=direct, probe_size=size, probe_reads=reads)
+    modes = ["direct"] if direct else ["buffered_cold", "buffered_hot"]
+    return dict(
+        **mount_info(root),
+        direct=direct,
+        probe_size=size,
+        probe_reads=[controls[k]["read_bytes"] for k in modes],
+        controls=controls,
+    )
 
 
 def prepare(paths, direct, *, hot=False):

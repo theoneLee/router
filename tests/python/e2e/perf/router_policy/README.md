@@ -28,7 +28,7 @@ for the [demo](profiles/demo.json)
 and a [second deployment](profiles/deployment.json). Preview a grid or
 [weighted scenarios](profiles/traffic.json), run Host and Disk, then
 [prepare AgentBench comparisons](CALIBRATION.md#validate-with-agentbench). Use a profile to hold
-engine settings fixed when changing the workload. The older flag-only
+engine settings fixed when changing the workload. See the [Mooncake Store workflow](CALIBRATION.md#external-calibration-with-mooncake-store) for External. The older flag-only
 interface below derives scheduler limits from the workload and compares
 against Router defaults. It remains available for reproducing earlier scans.
 
@@ -75,8 +75,9 @@ timed bursts. Overlapping transfer durations are cumulative.
   Resample entire paired bursts 1,000 times. Require at least five rounds
   and a lower 95% bound above 1 ms for GPU savings. Otherwise report
   absolute timings only. Clip a stable ratio to [0, 1] for scoring.
-- **Decisions.** `holdout` uses fresh prompts with GPU rivals at roughly
-  25%, 50% and 75% of the tier prefix. At equal load, compare
+- **Decisions.** V2 profiles sample aligned GPU rivals uniformly over the
+  input range and stratify the strict split separately. The older v1
+  `holdout` uses GPU rivals at roughly 25%, 50% and 75% of the tier prefix. At equal load, compare
   `ceil(input - weight * prefix)` with `input - gpu_prefix`. Split ties
   evenly for expected regret (excess mean TTFT over the faster path).
   `boundary` uses separate prompts and an aligned rival inside the two

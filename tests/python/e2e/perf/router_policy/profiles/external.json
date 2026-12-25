@@ -1,0 +1,47 @@
+{
+  "schema": "tier-calibration-v1",
+  "engine": {
+    "model": "Qwen/Qwen2.5-0.5B",
+    "revision": "060db6499f32faf8b98477b0a26969ef7d8b9987",
+    "dtype": "float16",
+    "tensor_parallel_size": 1,
+    "block_size": 16,
+    "max_model_len": 4096,
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 8192,
+    "kv_cache_memory_bytes": 2147483648,
+    "enable_prefix_caching": true,
+    "enable_chunked_prefill": true,
+    "enforce_eager": true
+  },
+  "offloading": {
+    "backend": "mooncake",
+    "blocks_per_chunk": 1,
+    "cache_ip": "127.0.0.1",
+    "worker_ip": "127.0.0.1",
+    "rpc_port": 50051,
+    "metadata_port": 18080,
+    "segment_bytes": 536870912,
+    "buffer_bytes": 33554432,
+    "run_id": "isolated01"
+  },
+  "workload": {
+    "input_lengths": [
+      1024
+    ],
+    "prefix_tokens": [
+      128,
+      256,
+      512,
+      768
+    ],
+    "concurrency": [
+      1
+    ],
+    "repeats": 6,
+    "seed": 9130100
+  },
+  "router": {
+    "external_credit": 0.6
+  }
+}

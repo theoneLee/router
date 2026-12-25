@@ -447,6 +447,12 @@ For [filesystem calibration](../../tests/python/e2e/perf/router_policy/CALIBRATI
 require storage read evidence as well as GPU load bytes. A page-cache
 hit alone cannot establish a disk credit.
 
+The [External workflow](../../tests/python/e2e/perf/router_policy/CALIBRATION.md#external-calibration-with-mooncake-store)
+checks Mooncake Store visibility on one host. It requires separate inference
+and cache nodes for calibration. Review the
+[per-prefix curves and decision comparisons](../../tests/python/e2e/perf/router_policy/CALIBRATION.md#verify-evidence-before-testing-a-flag)
+before trying any change in an isolated replay.
+
 ### Reading KV prediction metrics
 
 The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_tokens` histograms count the same HTTP attempts.
