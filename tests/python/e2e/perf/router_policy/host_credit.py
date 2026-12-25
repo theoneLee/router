@@ -9,11 +9,17 @@ import os
 import random
 import time
 from collections import defaultdict
-from itertools import product
+from itertools import chain, product
 from pathlib import Path
 from statistics import fmean
 
-BLOCK_SIZE = 16
+if __package__:
+    from . import tier_calibration as cal
+else:
+    import tier_calibration as cal
+
+BLOCK_SIZE = cal.BLOCK_SIZE
+DEFAULT = 0.8
 MODES = ("cold", "gpu", "cpu")
 COUNTERS = ("prefix_cache_hits", "external_prefix_cache_hits", "kv_offload_load_bytes")
 
@@ -54,6 +60,15 @@ def validate(batch, *, offload_mode="cpu"):
 
 def summarize(batches, *, strict_tokens=False):
     """Pair identical inputs, then compute a ratio of mean time savings."""
+    batches = iter(batches)
+    first = next(batches, None)
+    if first is None:
+        raise ValueError("expected one nonempty worker configuration per file")
+    batches = chain([first], batches)
+    if "schema" in first:
+        return cal.summarize(
+            batches, "cpu", DEFAULT, check_host, strict_tokens=strict_tokens
+        )
     cells = defaultdict(lambda: defaultdict(dict))
     profile = None
     for batch in batches:
@@ -258,9 +273,142 @@ def measure(args):
                 yield dict(batch, phase="warmup" if rep == 0 else "matrix")
 
 
+def check_host(batch, profile, mode):
+    validate(batch)
+    seconds = batch["io"]["gpu_seconds"]
+    if not math.isfinite(seconds) or seconds < 0 or (seconds > 0) != (mode == "cpu"):
+        raise ValueError("invalid CPU load time")
+    return True
+
+
+def load_seconds():
+    # get_metrics() truncates fractional counter values in vLLM 0.35.
+    from prometheus_client import REGISTRY
+
+    return sum(
+        s.value
+        for f in REGISTRY.collect()
+        if f.name == "vllm:kv_offload_load_time"
+        for s in f.samples
+        if s.name == f.name + "_total"
+    )
+
+
+def measure_host(llm, sampling, profile, prompts, mode, prefix, salt):
+    reset(llm, True)
+    inputs = [dict(p, cache_salt=salt) for p in prompts]
+    if mode != "cold":
+        warm = [
+            dict(p, prompt_token_ids=p["prompt_token_ids"][:prefix] + [0])
+            for p in inputs
+        ]
+        llm.generate(warm, sampling, use_tqdm=False)
+        if mode == "cpu":
+            reset(llm, False)
+    previous = load_seconds()
+    batch = timed_burst(llm, sampling, profile, inputs, mode, prefix, salt)
+    return dict(batch, io=dict(gpu_seconds=load_seconds() - previous))
+
+
+def timed_burst(llm, sampling, profile, inputs, mode, prefix, salt):
+    before = snapshot(llm)
+    start = time.perf_counter()
+    outputs = llm.generate(inputs, sampling, use_tqdm=False)
+    elapsed = time.perf_counter() - start
+    after = snapshot(llm)
+    return dict(
+        mode=mode,
+        prefix=prefix,
+        length=len(inputs[0]["prompt_token_ids"]),
+        concurrency=len(inputs),
+        kv_bpt=profile["kv_bpt"],
+        blocks_per_chunk=profile["blocks_per_chunk"],
+        salt=salt,
+        rows=request_rows(outputs),
+        seconds=elapsed,
+        request_ids=[o.request_id for o in outputs],
+        counters={k: after[k] - before[k] for k in before},
+    )
+
+
+def scan_worker():
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    os.environ["VLLM_USE_SIMPLE_KV_OFFLOAD"] = "0"
+    import vllm
+
+    if vllm.__version__.split("+")[0] != "0.35.0":
+        raise ValueError("scan instrumentation requires vLLM 0.35.0")
+
+
+def capture(args, llm, profile, tier, default, check, path):
+    profile.update(
+        schema=cal.SCHEMA,
+        tier=tier,
+        seed=getattr(args, "seed", 0),
+        cells=args.cells,
+        smoke_only=args.smoke_only,
+        gpu_blocks=llm.llm_engine.vllm_config.cache_config.num_gpu_blocks,
+        cpu_budget_bytes=4 * 2**30,
+        dtype="float16",
+        block_size=BLOCK_SIZE,
+    )
+    yield profile
+
+    def collect(seed, plan):
+        phase, rep, length, prefix, size, rival = plan
+        rng = random.Random(seed)
+        prompts = prompts_for(llm, rng, length, size)
+        modes = ["cold", "gpu", tier]
+        if phase == "smoke" and not profile.get("mount", {}).get("direct", True):
+            modes.append("hot")
+        paths = {}
+        for mode in rng.sample(modes, len(modes)):
+            paths[mode] = path(
+                prompts,
+                mode,
+                rival if mode == "gpu" else prefix,
+                f"{tier}-{seed}-{mode}",
+            )
+        return dict(phase=phase, round=rep, seed=seed, paths=paths)
+
+    for trial, _ in cal.run(profile, tier, default, check, collect, {}):
+        yield trial
+
+
+def scan(args):
+    scan_worker()
+    llm, sampling, profile = create_worker(args)
+    llm.generate([{"prompt_token_ids": [1, 2, 3]}], sampling, use_tqdm=False)
+
+    def path(prompts, mode, prefix, salt):
+        return measure_host(llm, sampling, profile, prompts, mode, prefix, salt)
+
+    yield from capture(args, llm, profile, "cpu", DEFAULT, check_host, path)
+
+
+def scan_options(commands):
+    run = commands.add_parser(
+        "scan", help="calibrate fixed-length inputs and test decision boundaries"
+    )
+    run.add_argument("path", type=Path)
+    run.add_argument("--model", required=True)
+    run.add_argument("--revision", required=True)
+    run.add_argument("--lengths", type=int, nargs="+", default=[2048])
+    run.add_argument(
+        "--prefix-tokens", type=int, nargs="+", default=[64, 128, 256, 512, 1024, 1536]
+    )
+    run.add_argument("--concurrency", type=int, nargs="+", default=[1])
+    run.add_argument("--blocks-per-chunk", type=int, default=1)
+    run.add_argument("--repeats", type=int, default=6)
+    run.add_argument("--seed", type=int, default=8120000)
+    run.add_argument("--smoke-only", action="store_true")
+    return run
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    scan_options(commands)
     run = commands.add_parser("measure", help="run an isolated dense FP16 worker")
     run.add_argument("path", type=Path)
     run.add_argument("--model", required=True)
@@ -275,7 +423,12 @@ def main():
     read.add_argument("--strict-tokens", action="store_true")
     args = parser.parse_args()
     try:
-        if args.command == "measure":
+        if args.command == "scan":
+            args.cells = cal.scan_cells(args)
+            with args.path.open("x", encoding="utf-8") as out:
+                for record in scan(args):
+                    print(json.dumps(record, allow_nan=False), file=out, flush=True)
+        elif args.command == "measure":
             chunk = BLOCK_SIZE * args.blocks_per_chunk
             if min(chunk, args.repeats, *args.concurrency) <= 0:
                 parser.error("chunk size, repeats and concurrency must be positive")
