@@ -18,13 +18,13 @@ MODES = ("cold", "gpu", "cpu")
 COUNTERS = ("prefix_cache_hits", "external_prefix_cache_hits", "kv_offload_load_bytes")
 
 
-def validate(batch):
+def validate(batch, *, offload_mode="cpu"):
     """Prove a homogeneous burst's cache origin before using any of its times."""
     mode = batch["mode"]
     length, prefix = batch["length"], batch["prefix"]
     size, bpt = batch["concurrency"], batch["kv_bpt"]
     rows = batch["rows"]
-    if mode not in MODES or batch.get("invalid"):
+    if mode not in ("cold", "gpu", offload_mode) or batch.get("invalid"):
         raise ValueError(f"invalid {mode} batch: {batch.get('invalid')}")
     chunk = BLOCK_SIZE * batch.get("blocks_per_chunk", 1)
     if not 0 < prefix < length or chunk <= 0 or prefix % chunk or bpt <= 0:
@@ -35,7 +35,7 @@ def validate(batch):
     # Every request has the same prefix length. Zero hits in the other tier
     # and the per-request cached totals exclude a mixture of cache sources.
     gpu = prefix if mode == "gpu" else 0
-    cpu = prefix if mode == "cpu" else 0
+    cpu = prefix if mode == offload_mode else 0
     expected = (gpu * size, cpu * size, cpu * size * bpt)
     for key, target in zip(COUNTERS, expected):
         observed = batch["counters"].get(key)
@@ -128,42 +128,51 @@ def snapshot(llm):
     return totals
 
 
-def measure_trial(llm, sampling, profile, length, prefix, concurrency, seed):
-    rng = random.Random(seed)
+def prompts_for(llm, rng, length, concurrency):
     vocab = llm.llm_engine.vllm_config.model_config.get_vocab_size()
     # Reserve zero as a sentinel so warming never extends the desired prefix.
-    prompts = [
+    return [
         {"prompt_token_ids": rng.choices(range(1, vocab), k=length)}
         for _ in range(concurrency)
     ]
+
+
+def reset(llm, all_tiers):
+    # A completed generation can still have asynchronous stores in flight.
+    for _ in range(60):
+        if llm.reset_prefix_cache(reset_connector=all_tiers):
+            return
+        time.sleep(0.05)
+    raise RuntimeError("prefix cache reset failed")
+
+
+def request_rows(outputs):
+    return [
+        dict(
+            cached=o.num_cached_tokens,
+            preemptions=o.metrics.num_preemptions,
+            ttft=o.metrics.first_token_latency * 1000,
+            token=o.outputs[0].token_ids[0],
+        )
+        for o in outputs
+    ]
+
+
+def measure_trial(llm, sampling, profile, length, prefix, concurrency, seed):
+    rng = random.Random(seed)
+    prompts = prompts_for(llm, rng, length, concurrency)
     warm = [{"prompt_token_ids": p["prompt_token_ids"][:prefix] + [0]} for p in prompts]
 
-    def reset(all_tiers):
-        # A completed generation can still have asynchronous stores in flight.
-        for _ in range(60):
-            if llm.reset_prefix_cache(reset_connector=all_tiers):
-                return
-            time.sleep(0.05)
-        raise RuntimeError("prefix cache reset failed")
-
     for mode in rng.sample(MODES, len(MODES)):
-        reset(True)
+        reset(llm, True)
         if mode != "cold":
             llm.generate(warm, sampling, use_tqdm=False)
             if mode == "cpu":
-                reset(False)
+                reset(llm, False)
         before = snapshot(llm)
         outputs = llm.generate(prompts, sampling, use_tqdm=False)
         after = snapshot(llm)
-        rows = [
-            dict(
-                cached=o.num_cached_tokens,
-                preemptions=o.metrics.num_preemptions,
-                ttft=o.metrics.first_token_latency * 1000,
-                token=o.outputs[0].token_ids[0],
-            )
-            for o in outputs
-        ]
+        rows = request_rows(outputs)
         batch = dict(
             **profile,
             seed=seed,
@@ -178,7 +187,7 @@ def measure_trial(llm, sampling, profile, length, prefix, concurrency, seed):
         yield batch
 
 
-def measure(args):
+def create_worker(args, **connector_options):
     # Keep vLLM, CUDA and downloads out of the offline path and test collection.
     os.environ["VLLM_USE_SIMPLE_KV_OFFLOAD"] = "0"
     import torch
@@ -202,7 +211,10 @@ def measure(args):
         kv_transfer_config={
             "kv_connector": "OffloadingConnector",
             "kv_role": "kv_both",
-            "kv_connector_extra_config": {"blocks_per_chunk": args.blocks_per_chunk},
+            "kv_connector_extra_config": {
+                "blocks_per_chunk": args.blocks_per_chunk,
+                **connector_options,
+            },
         },
         skip_tokenizer_init=True,
         disable_log_stats=False,
@@ -233,6 +245,11 @@ def measure(args):
     sampling = vllm.SamplingParams(
         temperature=0, max_tokens=1, ignore_eos=True, detokenize=False
     )
+    return llm, sampling, profile
+
+
+def measure(args):
+    llm, sampling, profile = create_worker(args)
     for rep in range(args.repeats + 1):
         for length, prefix, size in args.cells:
             for batch in measure_trial(

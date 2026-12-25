@@ -77,6 +77,86 @@ Do not use the time ratio as a replacement weight without testing actual
 worker choices. [Check host event visibility](../../../../../docs/load_balancing/kv_aware.md#check-worker-local-cpu-reuse)
 separately.
 
+## Single-worker disk credit benchmark
+
+Use [disk_credit.py](disk_credit.py) with vLLM 0.35.0 on one isolated Linux
+GPU. The experiment uses dense FP16 KV, 16-token blocks and 4 GiB each for
+device KV and the CPU tier. It stages filesystem reads through CPU memory
+with `TieringOffloadingSpec` and one `fs` tier. The direct GPU storage
+backend and GDS are outside its scope. Use an empty scratch directory on
+the target mount with room for all paths and rounds.
+
+```bash
+D=tests/python/e2e/perf/router_policy
+mkdir -p ./kv-scratch
+CUDA_VISIBLE_DEVICES=0 python "$D/disk_credit.py" measure disk.jsonl \
+  --root ./kv-scratch --model Qwen/Qwen2.5-0.5B \
+  --revision 060db6499f32faf8b98477b0a26969ef7d8b9987 \
+  --lengths 512 2048 --hit-percent 50 --concurrency 1 --repeats 6
+python "$D/disk_credit.py" summarize disk.jsonl > disk-summary.json
+```
+
+Use `--smoke-only` for a single probe. Every run starts with that same
+check. The summary requires only Python's standard library. Record the
+accelerator, driver, mount options and backing device with the JSONL file.
+The probe creates an isolated temporary subdirectory and removes it on
+exit. The raw output filename must be new.
+
+### What constitutes a disk restore
+
+- Before model initialization, try an aligned 4 MiB read on the actual mount.
+  Check its content and the reader's Linux storage counters. A successful
+  direct I/O probe alone can also occur on a memory filesystem.
+- Reuse the same synthetic IDs across each randomized comparison. Salt each
+  path separately because resetting the connector preserves files. Warm only
+  the intended prefix, wait for pending transfers, then clear GPU and CPU
+  state before the filesystem read. Reject a cold or GPU baseline with any
+  unexpected promotion.
+- The engine runs in process so [disk_io.py](disk_io.py) can observe vLLM's
+  synchronous fs calls inside each reader thread. Match warmed files to
+  loaded files. Check fs bytes using the padded slot stride, then check GPU
+  load bytes using the model's dense KV layout. Inspect both promotion and
+  allocation failures, preemptions, cached counts and first tokens.
+- The source of storage evidence is the change in `/proc/thread-self/io`
+  around each file batch. Require exact bytes and exclude memory filesystems.
+  Buffered reads request eviction of just the synced target files, with a
+  separate hot control during the probe. Readahead or missing accounting can
+  make a valid transfer inconclusive. This shows guest storage traffic only.
+- A failed probe or an invalid transfer stops the run. Unproven storage
+  reads produce `functional_only` and no credit. Preserve partial JSONL and
+  the error log if a run fails. After the probe, any first-token difference
+  in either split excludes the entire setting from calibration. A `partial`
+  report lists those settings as `invalid_outputs` with mismatch counts and
+  no credit. Inspect raw token IDs before interpreting a difference.
+
+### Interpret the offline comparison
+
+For each cell the reader reports mean and p95 first-token latency,
+one-token requests per second, mean transferred bytes per burst and
+cumulative transfer times. Concurrent I/O times can overlap. Bootstrap
+whole paired bursts 1,000 times. Omit the savings ratio below five rounds
+or when the lower 95% bound for the GPU saving is at most 1 ms.
+
+Fresh holdout bursts compare the disk prefix against shorter GPU prefixes
+at approximately 25%, 50% and 75% of its length, aligned to chunks.
+At equal load, compare rounded-up remaining prefill work and split ties
+evenly. Regret is excess TTFT over the faster measured path. Report a
+cell-specific candidate only if its paired 95% gain interval beats 0.3
+and its mean regret is no worse than either endpoint. The estimate does
+not establish simultaneous-worker performance, Router event visibility,
+or a portable weight. Router defaults and regular CI workloads are unchanged.
+
+### Check Router visibility separately
+
+The timed probe leaves event publishing off. To check a deployment with
+vLLM 0.35.0, enable global KV cache events, set `enable_kv_events` on the
+`fs` tier and set `self_describing_kv_events` in the connector extra config.
+Check for group-0 `STORAGE` stores with full-width hashes, a matching block
+size and full-attention metadata. In a separate replay with 16-token
+blocks, placeholder stores with a zero block size triggered `InvalidBatch`.
+Check `vllm_router_kv_source_recovery_events_total` for `validation_failed`
+before attributing a missed placement to the disk credit.
+
 ## Run
 
 ### Worker startup ports
