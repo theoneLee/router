@@ -14,9 +14,10 @@ from pathlib import Path
 from statistics import fmean
 
 if __package__:
-    from . import tier_calibration as cal
+    from . import tier_calibration as cal, tier_profile as operator
 else:
     import tier_calibration as cal
+    import tier_profile as operator
 
 BLOCK_SIZE = cal.BLOCK_SIZE
 DEFAULT = 0.8
@@ -32,7 +33,9 @@ def validate(batch, *, offload_mode="cpu"):
     rows = batch["rows"]
     if mode not in ("cold", "gpu", offload_mode) or batch.get("invalid"):
         raise ValueError(f"invalid {mode} batch: {batch.get('invalid')}")
-    chunk = BLOCK_SIZE * batch.get("blocks_per_chunk", 1)
+    chunk = (
+        BLOCK_SIZE if mode == "gpu" else BLOCK_SIZE * batch.get("blocks_per_chunk", 1)
+    )
     if not 0 < prefix < length or chunk <= 0 or prefix % chunk or bpt <= 0:
         raise ValueError("invalid prefix or KV layout")
     if not rows or len(rows) != size:
@@ -66,7 +69,7 @@ def summarize(batches, *, strict_tokens=False):
         raise ValueError("expected one nonempty worker configuration per file")
     batches = chain([first], batches)
     if "schema" in first:
-        return cal.summarize(
+        return operator.summarize(
             batches, "cpu", DEFAULT, check_host, strict_tokens=strict_tokens
         )
     cells = defaultdict(lambda: defaultdict(dict))
@@ -210,19 +213,28 @@ def create_worker(args, **connector_options):
 
     if torch.cuda.device_count() != 1:
         raise ValueError("select one GPU with CUDA_VISIBLE_DEVICES")
+    deployment = getattr(args, "deployment", None)
+    options = (
+        operator.engine_args(deployment)
+        if deployment
+        else dict(
+            model=args.model,
+            revision=args.revision,
+            dtype="float16",
+            max_model_len=max(args.lengths) + 1,
+            max_num_seqs=max(args.concurrency),
+            max_num_batched_tokens=4096,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            block_size=BLOCK_SIZE,
+            kv_offloading_size=4,
+            kv_offloading_backend="native",
+            kv_cache_memory_bytes=4 * 2**30,
+            enforce_eager=True,
+        )
+    )
     llm = vllm.LLM(
-        model=args.model,
-        revision=args.revision,
-        dtype="float16",
-        max_model_len=max(args.lengths) + 1,
-        max_num_seqs=max(args.concurrency),
-        max_num_batched_tokens=4096,
-        enable_chunked_prefill=True,
-        enable_prefix_caching=True,
-        block_size=BLOCK_SIZE,
-        kv_offloading_size=4,
-        kv_offloading_backend="native",
-        kv_cache_memory_bytes=4 * 2**30,
+        **options,
         kv_transfer_config={
             "kv_connector": "OffloadingConnector",
             "kv_role": "kv_both",
@@ -233,7 +245,6 @@ def create_worker(args, **connector_options):
         },
         skip_tokenizer_init=True,
         disable_log_stats=False,
-        enforce_eager=True,
     )
     config = llm.llm_engine.vllm_config
     if config.kv_transfer_config.kv_connector != "OffloadingConnector":
@@ -257,6 +268,16 @@ def create_worker(args, **connector_options):
         repeats=args.repeats,
         num_cells=len(args.cells),
     )
+    if deployment:
+        from vllm.distributed.kv_transfer.kv_transfer_state import get_kv_transfer_group
+
+        spec = get_kv_transfer_group().connector_worker.spec
+        tier = "disk" if "secondary_tiers" in connector_options else "cpu"
+        profile["deployment"] = deployment
+        profile["effective"] = operator.readback(
+            config, spec, deployment, args.cells, tier
+        )
+        print("Effective settings", json.dumps(profile["effective"]), flush=True)
     sampling = vllm.SamplingParams(
         temperature=0, max_tokens=1, ignore_eos=True, detokenize=False
     )
@@ -348,10 +369,14 @@ def capture(args, llm, profile, tier, default, check, path):
         cells=args.cells,
         smoke_only=args.smoke_only,
         gpu_blocks=llm.llm_engine.vllm_config.cache_config.num_gpu_blocks,
-        cpu_budget_bytes=4 * 2**30,
+        cpu_budget_bytes=profile["effective"]["offloading"]["cpu_kv_bytes"]
+        if "deployment" in profile
+        else 4 * 2**30,
         dtype="float16",
         block_size=BLOCK_SIZE,
     )
+    if "deployment" in profile:
+        default = operator.check_capture(profile, tier)
     yield profile
 
     def collect(seed, plan):
@@ -391,16 +416,20 @@ def scan_options(commands):
         "scan", help="calibrate fixed-length inputs and test decision boundaries"
     )
     run.add_argument("path", type=Path)
-    run.add_argument("--model", required=True)
-    run.add_argument("--revision", required=True)
-    run.add_argument("--lengths", type=int, nargs="+", default=[2048])
+    run.add_argument("--profile", type=Path, help="versioned deployment JSON")
     run.add_argument(
-        "--prefix-tokens", type=int, nargs="+", default=[64, 128, 256, 512, 1024, 1536]
+        "--preflight",
+        action="store_true",
+        help="validate a profile and print the plan on CPU",
     )
-    run.add_argument("--concurrency", type=int, nargs="+", default=[1])
-    run.add_argument("--blocks-per-chunk", type=int, default=1)
-    run.add_argument("--repeats", type=int, default=6)
-    run.add_argument("--seed", type=int, default=8120000)
+    run.add_argument("--model")
+    run.add_argument("--revision")
+    run.add_argument("--lengths", type=int, nargs="+")
+    run.add_argument("--prefix-tokens", type=int, nargs="+")
+    run.add_argument("--concurrency", type=int, nargs="+")
+    run.add_argument("--blocks-per-chunk", type=int)
+    run.add_argument("--repeats", type=int)
+    run.add_argument("--seed", type=int)
     run.add_argument("--smoke-only", action="store_true")
     return run
 
@@ -424,10 +453,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "scan":
-            args.cells = cal.scan_cells(args)
-            with args.path.open("x", encoding="utf-8") as out:
-                for record in scan(args):
-                    print(json.dumps(record, allow_nan=False), file=out, flush=True)
+            return operator.execute(args, scan, summarize)
         elif args.command == "measure":
             chunk = BLOCK_SIZE * args.blocks_per_chunk
             if min(chunk, args.repeats, *args.concurrency) <= 0:

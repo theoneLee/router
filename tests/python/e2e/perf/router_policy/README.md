@@ -23,6 +23,12 @@ the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
 ## Tier Credit Calibration
 
+Start with the [operator guide](CALIBRATION.md) for the [demo](profiles/demo.json)
+and a [second deployment](profiles/deployment.json). Use a profile to hold
+engine settings fixed when changing the workload. The older flag-only
+interface below derives scheduler limits from the workload and compares
+against Router defaults. It remains available for reproducing earlier scans.
+
 Use the opt-in `scan` command to answer two questions on one idle worker.
 When does reuse save time over recomputing the prefix? Does a different
 credit select a faster path at equal load? This is an offline estimate.

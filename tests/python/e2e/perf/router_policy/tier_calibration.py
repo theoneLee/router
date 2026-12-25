@@ -173,11 +173,21 @@ def crossings(results, tier):
     return reports
 
 
+def gpu_step(profile):
+    # GPU hits only need a device block. Replay the original chunk-aligned
+    # schedule for files captured before deployment profiles were added.
+    return (
+        BLOCK_SIZE
+        if "deployment" in profile
+        else BLOCK_SIZE * profile["blocks_per_chunk"]
+    )
+
+
 def schedule(profile):
     """Fixed controls before any adaptive probe. Never fit on held-out data."""
     length, prefix, _ = profile["cells"][0]
     yield ("smoke", 0, length, prefix, 1, prefix)
-    chunk = BLOCK_SIZE * profile["blocks_per_chunk"]
+    chunk = gpu_step(profile)
     for phase in ("matrix", "holdout"):
         for rep in range(profile["repeats"]):
             for length, prefix, size in profile["cells"]:
@@ -192,7 +202,7 @@ def plans(profile, groups, tier, default):
     yield from schedule(profile)
     if "schema" not in profile:  # Legacy triplets have only broad holdouts.
         return
-    chunk = BLOCK_SIZE * profile["blocks_per_chunk"]
+    chunk = gpu_step(profile)
     for cell, phases in groups.items():
         matrix = phases["matrix"]
         if any(map(mismatches, matrix)):

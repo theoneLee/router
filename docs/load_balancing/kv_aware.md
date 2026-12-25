@@ -439,7 +439,9 @@ because their token IDs can reveal input text.
 Use the offline [Tier Credit Calibration tool](../../tests/python/e2e/perf/router_policy/README.md#tier-credit-calibration)
 to find when a CPU restore saves time over recomputation. At equal load,
 test whether changing the host credit selects a faster path on fresh
-inputs. Validate any candidate with representative multi-worker traffic.
+inputs. Follow the [operator guide](../../tests/python/e2e/perf/router_policy/CALIBRATION.md)
+to copy one worker's settings, verify them in isolation and compare with your
+current credit. Validate any candidate with representative multi-worker traffic.
 
 For [filesystem calibration](../../tests/python/e2e/perf/router_policy/README.md#single-worker-disk-credit-benchmark),
 require storage read evidence as well as GPU load bytes. A page-cache
