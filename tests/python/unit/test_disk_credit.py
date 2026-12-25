@@ -320,3 +320,62 @@ def test_scan_skips_untrustworthy_fit():
     assert row["status"] == "invalid_outputs" and row["disk_credit"] is None
     with pytest.raises(ValueError, match="trailing"):
         dc.summarize(records)
+
+
+def test_profiled_disk_report_and_storage_veto():
+    from pathlib import Path
+
+    records = scan_records()
+    demo = json.loads((Path(dc.__file__).parent / "profiles/demo.json").read_text())
+    demo["workload"].update(input_lengths=[128], prefix_tokens=[96], seed=0)
+    header = records[0]
+    header.update(
+        deployment=demo,
+        model=demo["engine"]["model"],
+        revision=demo["engine"]["revision"],
+        block_size=16,
+        dtype="float16",
+        gpu_blocks=1024,
+        cpu_budget_bytes=4 * 2**30,
+        hardware="mock",
+        effective=dict(
+            spec="TieringOffloadingSpec",
+            engine=demo["engine"],
+            offloading=demo["offloading"],
+            gpu_blocks=1024,
+        ),
+    )
+    result = dc.summarize(records)
+    row = result["results"][0]
+    assert (
+        row["action"] == "CANDIDATE_FOR_REPLAY"
+        and row["current"]["weight"] == dc.DEFAULT
+    )
+    assert "--kv-penalty-disk 0.8" in dc.host.operator.describe(result)
+    records[-1]["paths"]["disk"]["reads"][0]["read_bytes"] = 0
+    stopped = dc.summarize(records)
+    assert stopped["status"] == "functional_only" and "results" not in stopped
+    assert "Functional evidence only" in dc.host.operator.describe(stopped)
+
+
+def test_disk_preflight_requires_no_gpu_or_mount(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    profile = Path(dc.__file__).parent / "profiles/deployment.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "disk_credit",
+            "scan",
+            str(tmp_path / "raw"),
+            "--profile",
+            str(profile),
+            "--root",
+            str(tmp_path / "scratch"),
+            "--preflight",
+        ],
+    )
+    dc.main()
+    assert json.loads(capsys.readouterr().out)["cells"][-1] == [2048, 1536, 4]
+    assert not list(tmp_path.iterdir())

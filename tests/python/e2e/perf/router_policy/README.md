@@ -146,7 +146,9 @@ separately.
 ## Single-worker disk credit benchmark
 
 Use [disk_credit.py](disk_credit.py) with vLLM 0.35.0 on one isolated Linux
-GPU. The experiment uses dense FP16 KV, 16-token blocks and 4 GiB each for
+GPU. The [profile workflow](CALIBRATION.md#filesystem-calibration) shares
+the host command and report format. The flag-only example uses dense FP16
+KV, 16-token blocks and 4 GiB each for
 device KV and the CPU tier. It stages filesystem reads through CPU memory
 with `TieringOffloadingSpec` and one `fs` tier. The direct GPU storage
 backend and GDS are outside its scope. Use an empty scratch directory on

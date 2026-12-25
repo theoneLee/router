@@ -443,7 +443,7 @@ inputs. Follow the [operator guide](../../tests/python/e2e/perf/router_policy/CA
 to copy one worker's settings, verify them in isolation and compare with your
 current credit. Validate any candidate with representative multi-worker traffic.
 
-For [filesystem calibration](../../tests/python/e2e/perf/router_policy/README.md#single-worker-disk-credit-benchmark),
+For [filesystem calibration](../../tests/python/e2e/perf/router_policy/CALIBRATION.md#filesystem-calibration),
 require storage read evidence as well as GPU load bytes. A page-cache
 hit alone cannot establish a disk credit.
 

@@ -166,3 +166,35 @@ aggregates cells into a global recommendation or changes a serving process.
 Recalibrate after changing model or revision, hardware or placement, vLLM,
 KV layout, memory budget, scheduler limits, storage path, traffic mix or the
 baseline credit. Preserve older profiles and results for comparison.
+
+## Filesystem calibration
+
+Use the **same JSON file** as the host scan. The disk entry point selects
+`router.disk_credit` and stages `fs` through CPU with
+`TieringOffloadingSpec` (two read and two write threads). The CPU budget
+still matters. To repeat the same-model control, substitute `matched.json`
+and a fresh capture name in the commands below. Choose a new scratch directory on the actual target mount,
+separate from any serving cache. The path is a local argument, so the
+profile is portable.
+
+```bash
+mkdir -p ./kv-scratch
+python "$D/disk_credit.py" scan disk.jsonl --profile my-worker.json --root ./kv-scratch --preflight
+CUDA_VISIBLE_DEVICES=0 python "$D/disk_credit.py" scan disk.jsonl --profile my-worker.json --root ./kv-scratch
+cat disk.jsonl.txt
+python "$D/disk_credit.py" summarize disk.jsonl > disk-replay.json
+diff -u disk.jsonl.json disk-replay.json
+```
+
+CPU preflight checks the configuration. A full run additionally probes
+`O_DIRECT` on the chosen mount before loading the model. It gates the matrix
+on a verified restore with independent cache namespaces, file identity,
+reader I/O, zero promotion failures and exact GPU load bytes. Buffered I/O
+requires an evicted read and a hot control. A `functional_only` stop
+suppresses all candidates. Check the mount, device type, page residency and
+Linux per-thread I/O accounting before retrying. Virtual devices do not
+prove a physical disk type. See [storage checks](README.md#what-constitutes-a-disk-restore).
+
+For a qualifying cell, compare the reported `--kv-penalty-disk` value with
+the configured baseline on isolated Routers. First confirm Router can see
+Disk placement. A successful worker restore alone cannot establish this.

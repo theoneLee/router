@@ -205,7 +205,9 @@ def disk_metrics(result, matrix):
 
 
 def summarize(records):
-    return cal.summarize(records, "disk", DEFAULT, check_path, enrich=disk_metrics)
+    return host.operator.summarize(
+        records, "disk", DEFAULT, check_path, enrich=disk_metrics
+    )
 
 
 def main():
@@ -226,10 +228,10 @@ def main():
     commands.add_parser("summarize").add_argument("path", type=Path)
     args = cli.parse_args()
     try:
-        if args.command in ("measure", "scan"):
-            args.cells = (
-                cal.scan_cells(args) if args.command == "scan" else planned_cells(args)
-            )
+        if args.command == "scan":
+            return host.operator.execute(args, measure, summarize)
+        if args.command == "measure":
+            args.cells = planned_cells(args)
             with args.path.open("x", encoding="utf-8") as f:
                 for record in measure(args):
                     print(json.dumps(record, allow_nan=False), file=f, flush=True)
