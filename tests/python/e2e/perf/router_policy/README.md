@@ -144,15 +144,16 @@ GPU. The experiment uses dense FP16 KV, 16-token blocks and 4 GiB each for
 device KV and the CPU tier. It stages filesystem reads through CPU memory
 with `TieringOffloadingSpec` and one `fs` tier. The direct GPU storage
 backend and GDS are outside its scope. Use an empty scratch directory on
-the target mount with room for all paths and rounds.
+the target mount. The probe removes its own files after each drained path.
 
 ```bash
 D=tests/python/e2e/perf/router_policy
 mkdir -p ./kv-scratch
-CUDA_VISIBLE_DEVICES=0 python "$D/disk_credit.py" measure disk.jsonl \
+CUDA_VISIBLE_DEVICES=0 python "$D/disk_credit.py" scan disk.jsonl \
   --root ./kv-scratch --model Qwen/Qwen2.5-0.5B \
   --revision 060db6499f32faf8b98477b0a26969ef7d8b9987 \
-  --lengths 512 2048 --hit-percent 50 --concurrency 1 --repeats 6
+  --lengths 2048 --prefix-tokens 64 128 256 512 1024 1536 \
+  --concurrency 1 --repeats 6 --seed 8130000
 python "$D/disk_credit.py" summarize disk.jsonl > disk-summary.json
 ```
 
@@ -185,26 +186,20 @@ exit. The raw output filename must be new.
 - A failed probe or an invalid transfer stops the run. Unproven storage
   reads produce `functional_only` and no credit. Preserve partial JSONL and
   the error log if a run fails. After the probe, any first-token difference
-  in either split excludes the entire setting from calibration. A `partial`
+  in any phase excludes the entire setting from calibration. A `partial`
   report lists those settings as `invalid_outputs` with mismatch counts and
   no credit. Inspect raw token IDs before interpreting a difference.
 
 ### Interpret the offline comparison
 
-For each cell the reader reports mean and p95 first-token latency,
-one-token requests per second, mean transferred bytes per burst and
-cumulative transfer times. Concurrent I/O times can overlap. Bootstrap
-whole paired bursts 1,000 times. Omit the savings ratio below five rounds
-or when the lower 95% bound for the GPU saving is at most 1 ms.
-
-Fresh holdout bursts compare the disk prefix against shorter GPU prefixes
-at approximately 25%, 50% and 75% of its length, aligned to chunks.
-At equal load, compare rounded-up remaining prefill work and split ties
-evenly. Regret is excess TTFT over the faster measured path. Report a
-cell-specific candidate only if its paired 95% gain interval beats 0.3
-and its mean regret is no worse than either endpoint. The estimate does
-not establish simultaneous-worker performance, Router event visibility,
-or a portable weight. Router defaults and regular CI workloads are unchanged.
+The [shared scan](#tier-credit-calibration) compares against Disk 0.3.
+Check `disk_credit`, `holdout` and `boundary` alongside the per-stage
+times, logical GPU bytes and guest storage bytes. A failure to verify
+storage on any targeted probe invalidates the whole calibration. File
+timings include the tiered connector on misses and can overlap other
+stages. Use `measure --hit-percent 50` for percentage-based grids.
+Historical files without a schema have broad holdouts only. Their
+estimates have not passed the additional boundary check.
 
 ### Check Router visibility separately
 

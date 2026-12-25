@@ -276,3 +276,47 @@ def test_producer_stops_before_second_trial(tmp_path, monkeypatch, verified, exp
     assert summary["status"] == expected
     assert calls[0][1] == calls[1][1] == calls[2][1]
     assert not list(tmp_path.iterdir())
+
+
+def scan_records():
+    data = list(run(prefixes=(96,)))
+    data[0].update(schema=dc.cal.SCHEMA, tier="disk", seed=0)
+    rival = dc.cal.boundary((128, 96, 1), 0.8, dc.DEFAULT, 16)
+    for rep in range(1, 7):
+        seed = len(data) - 1
+        paths = {
+            m: sample(m, rival if m == "gpu" else 96, f"{seed}-{m}") for m in dc.MODES
+        }
+        paths["gpu"]["rows"][0]["ttft"] = 11
+        data.append(dict(seed=seed, phase="boundary", round=rep, paths=paths))
+    return data
+
+
+def test_scan_checks_storage_even_on_boundary():
+    records = scan_records()
+    row = dc.summarize(records)["results"][0]
+    assert row["disk_credit"] == pytest.approx(0.8)
+    assert row["boundary"]["gain_ci95_ms"] == [4, 4]
+    assert row["boundary"]["strict_flips"] == 6
+    assert row["boundary"]["gpu_prefixes"] == [48]
+    records[-1]["paths"]["disk"]["reads"][0]["read_bytes"] = 0
+    stopped = dc.summarize(records)
+    assert stopped["status"] == "functional_only" and stopped["disk_credit"] is None
+
+
+def test_scan_rejects_dropped_probes_and_unsupported_format():
+    records = scan_records()
+    with pytest.raises(ValueError, match="incomplete"):
+        dc.summarize(records[:-6])
+    records[0]["schema"] = "unknown"
+    with pytest.raises(ValueError, match="incompatible"):
+        dc.summarize(records)
+
+
+def test_scan_skips_untrustworthy_fit():
+    records = scan_records()
+    records[2]["paths"]["disk"]["rows"][0]["token"] = 77
+    row = dc.summarize(records[:-6])["results"][0]
+    assert row["status"] == "invalid_outputs" and row["disk_credit"] is None
+    with pytest.raises(ValueError, match="trailing"):
+        dc.summarize(records)
