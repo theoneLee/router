@@ -404,6 +404,41 @@ Start Router with `RUST_LOG=info,vllm_router_rs::kv_index=debug`. After the warm
 | Worker local reuse | Worker `/metrics`. Look for `vllm:prefix_cache_hits_total`. | Increases on the repeat. For P/D, inspect Prefill. |
 | P/D transfer | Send a fresh prompt. Compare Decode's `vllm:nixl_bytes_transferred_sum` counter. | Requests that need remote KV complete a read. |
 
+### Check worker-local CPU reuse
+
+Check the worker and Router separately before tuning `--kv-penalty-host`.
+A nonzero worker hit count alone does not show that Router can price the prefix.
+
+1. **Verify the restore.** On an isolated worker using native CPU offload,
+   warm a prefix, clear only GPU KV (in Python, use
+   `llm.reset_prefix_cache(reset_connector=False)`), then send the same
+   prefix with a fresh suffix. Compare counter deltas around the second
+   request. For a CPU-only hit, `vllm:prefix_cache_hits_total` stays flat,
+   `vllm:external_prefix_cache_hits_total` increases by the reused token count
+   and `vllm:kv_offload_load_bytes_total` increases by the restored KV bytes.
+   Other connectors can also report external hits.
+2. **Check the events.** For dense full attention, inspect a synthetic
+   `BlockStored` on the [configured topic](#set-the-event-ports). Check
+   `medium="CPU"`, `kv_cache_spec_kind="full_attention"`, the group,
+   block size, token IDs and full-width hashes. Router skips CPU stores
+   without a cache kind because they cannot prove worker-local residency.
+   Other events in the batch can still advance the sequence.
+3. **Check the decision.** Start Router with
+   `RUST_LOG=info,vllm_router_rs::kv_index=debug,vllm_router_rs::policies::kv_aware=debug`.
+   Wait for event application, then inspect `credited_prefix_tokens` in
+   the `KV prefix decision` log for the same input. Keep worker load fixed
+   and exclude GPU hits on that prefix. A placement hit alone does not
+   identify the storage tier.
+
+On vLLM versions that support self-describing native offload events, set
+`self_describing_kv_events` to `true` in the worker's
+`kv_connector_extra_config`. The [performance launcher](../../tests/python/e2e/perf/router_policy/stack_launcher.py)
+shows the connector configuration. Use synthetic prompts when capturing events
+because their token IDs can reveal input text.
+
+For a controlled cold, GPU and CPU comparison, see the
+[single-worker host credit benchmark](../../tests/python/e2e/perf/router_policy/README.md#single-worker-host-credit-benchmark).
+
 ### Reading KV prediction metrics
 
 The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_tokens` histograms count the same HTTP attempts.

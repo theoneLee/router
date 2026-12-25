@@ -21,6 +21,62 @@ Workers, the router, and benchmark replay use [`helpers/process.py`](../../../he
 The suite supplies per-case environment overrides; the shared launcher inherits
 the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
+## Single-worker host credit benchmark
+
+Run [host_credit.py](host_credit.py) separately from the multi-worker replay
+suite. It measures one local vLLM engine with synthetic token IDs. No Router
+process or AgentX corpus is needed. The regular CI scenarios are unchanged.
+
+Use an isolated CUDA GPU with enough room for the weights, 4 GiB of device KV
+and runtime overhead, plus 4 GiB of CPU offload memory. The probe targets
+vLLM 0.35.0 with native `OffloadingConnector`, dense full attention, FP16 KV
+and one rank. Run from the repository root with a new output filename.
+
+```bash
+PROBE=tests/python/e2e/perf/router_policy/host_credit.py
+CUDA_VISIBLE_DEVICES=0 python "$PROBE" measure host.jsonl \
+  --model Qwen/Qwen2.5-0.5B \
+  --revision 060db6499f32faf8b98477b0a26969ef7d8b9987 \
+  --lengths 512 2048 --hit-percent 50 --concurrency 1 4 --repeats 5
+```
+
+Each combination gets one warmup and five measured rounds in this example.
+The requested prefix rounds down to whole offload chunks (one 16-token block
+per chunk by default). Set `--blocks-per-chunk 16` to try the transfer
+granularity used by this suite's native worker launcher. A 100% target still
+leaves a suffix for computing logits. Choose distinct, nonzero aligned prefixes.
+
+Each round reuses an identical burst in randomized path order. Clear both
+tiers before each path. The cold path measures directly. The GPU and CPU
+paths first warm the prefix with a different suffix token outside the timed
+call. Only the CPU path resets GPU KV again, retaining connector state.
+The probe checks each request's cached count, preemptions and first-token
+latency, then checks local hits, external hits and load bytes for the burst.
+A CPU burst must load exactly `prefix × concurrency × KV bytes per token`.
+The per-token size is `2 × layers × KV heads × head size × 2` for FP16 K and V.
+
+Recompute the summary with the Python standard library on a CPU machine.
+Keep one engine configuration per file. Add `--strict-tokens` to fail on
+any first-token disagreement. By default the summary reports the count
+and keeps the measured triplet.
+
+```bash
+python "$PROBE" summarize host.jsonl > host-summary.json
+```
+
+The output lists mean time to first token in milliseconds by path.
+`savings_ratio` divides the mean cold-to-CPU saving by the mean cold-to-GPU
+saving. A negative value means CPU reuse took longer than cold computation.
+A nonpositive GPU saving gives `null`. Check the absolute differences
+when the denominator is small. Bursts can change completion order, so the
+ratio can exceed one.
+
+This measurement excludes HTTP, worker selection and event delivery.
+Router applies `--kv-penalty-host` to tokens and also considers load.
+Do not use the time ratio as a replacement weight without testing actual
+worker choices. [Check host event visibility](../../../../../docs/load_balancing/kv_aware.md#check-worker-local-cpu-reuse)
+separately.
+
 ## Run
 
 ### Worker startup ports
