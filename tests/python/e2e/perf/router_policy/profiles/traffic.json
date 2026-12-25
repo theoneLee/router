@@ -1,0 +1,8 @@
+{
+  "repeats": 6,
+  "seed": 472900,
+  "scenarios": [
+    {"name": "short", "input_tokens": 1024, "cached_ratio": 0.5, "concurrency": 1, "weight": 0.7},
+    {"name": "burst", "input_tokens": 1536, "prefix_tokens": 1024, "concurrency": 2, "weight": 0.3}
+  ]
+}

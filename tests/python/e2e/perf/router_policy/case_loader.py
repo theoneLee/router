@@ -226,7 +226,7 @@ def _hub_model_files(model: str) -> tuple[str, tuple[str, ...]]:
     return info.sha, tuple(file.rfilename for file in info.siblings)
 
 
-def prepare_model(model: str) -> Path:
+def prepare_model(model: str, revision: str | None = None) -> Path:
     """Resolve a local snapshot before the worker processes start."""
     snapshot = Path(model).expanduser()
     if snapshot.is_dir():
@@ -236,7 +236,9 @@ def prepare_model(model: str) -> Path:
     from huggingface_hub import snapshot_download, try_to_load_from_cache
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    if model == _DEFAULT_MODEL:
+    if revision:
+        expected_files = ()
+    elif model == _DEFAULT_MODEL:
         revision, expected_files = _DEFAULT_MODEL_REVISION, _DEFAULT_MODEL_FILES
     else:
         revision, expected_files = _hub_model_files(model)

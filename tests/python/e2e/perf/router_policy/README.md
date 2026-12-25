@@ -21,6 +21,209 @@ Workers, the router, and benchmark replay use [`helpers/process.py`](../../../he
 The suite supplies per-case environment overrides; the shared launcher inherits
 the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
+## Tier Credit Calibration
+
+Start with [calibrate.py](calibrate.py) and the [operator guide](CALIBRATION.md)
+for the [demo](profiles/demo.json)
+and a [second deployment](profiles/deployment.json). Preview a grid or
+[weighted scenarios](profiles/traffic.json), run Host and Disk, then
+[prepare AgentBench comparisons](CALIBRATION.md#validate-with-agentbench). Use a profile to hold
+engine settings fixed when changing the workload. The older flag-only
+interface below derives scheduler limits from the workload and compares
+against Router defaults. It remains available for reproducing earlier scans.
+
+Use the opt-in `scan` command to answer two questions on one idle worker.
+When does reuse save time over recomputing the prefix? Does a different
+credit select a faster path at equal load? This is an offline estimate.
+It excludes live routing, queues, HTTP, event delivery and simultaneous
+workers. Use the AgentBench scenarios separately for workload evaluation.
+
+Run on a single CUDA GPU with vLLM 0.35.0. The example pins a dense FP16
+model, one rank, a 4 GiB GPU KV budget and 4 GiB of CPU offload. Reserve
+additional memory for weights and the runtime. Use a fresh output path.
+
+```bash
+D=tests/python/e2e/perf/router_policy
+CUDA_VISIBLE_DEVICES=0 python "$D/host_credit.py" scan host-scan.jsonl \
+  --model Qwen/Qwen2.5-3B --revision 3aab1f1954e9cc14eb9509a215f9e5ca08227a9b \
+  --lengths 2048 --prefix-tokens 64 128 256 512 1024 1536 \
+  --concurrency 1 --repeats 6 --seed 8130000
+python "$D/host_credit.py" summarize host-scan.jsonl > host-scan.json
+python -m pytest -q tests/python/unit/test_tier_calibration.py
+```
+
+Use `--smoke-only` to stop after the first verified comparison. Save the
+JSONL, command, driver, model revision and hardware together. Replay uses
+only Python's standard library. The first record includes effective GPU
+blocks, block size, bytes per token and the CPU budget. Each burst reports
+its wall time, engine TTFT, first token, observed hit counters and transfer
+bytes and seconds. Throughput is one-token requests per second within
+timed bursts. Overlapping transfer durations are cumulative.
+
+### Reading a scan
+
+- **Crossover.** Inspired by [llm-d's token ladder](https://github.com/llm-d/llm-d/blob/5780cdf22a2a79df2549e39a7b0590136728f0ee/guides/recipes/router/calibration/README.md#calibrating-mincachedtokendelta),
+  sweep exact prefix lengths while holding total input and concurrency
+  fixed. Each prefix must span at least two whole chunks and leave a
+  suffix. A win or loss requires a paired 95% interval for cold minus
+  restore time entirely above or below zero. Report a bracket only with
+  a measured loss, two consecutive wins ending the ladder and no later
+  reversal. No interpolation or extrapolation. See `crossings` for
+  uncertainty, excluded settings and one-sided results.
+- **Fit.** Run cold, GPU and CPU paths on identical IDs in random order
+  with fresh cache namespaces. Reuse the ratio of mean savings below.
+  Resample entire paired bursts 1,000 times. Require at least five rounds
+  and a lower 95% bound above 1 ms for GPU savings. Otherwise report
+  absolute timings only. Clip a stable ratio to [0, 1] for scoring.
+- **Decisions.** `holdout` uses fresh prompts with GPU rivals at roughly
+  25%, 50% and 75% of the tier prefix. At equal load, compare
+  `ceil(input - weight * prefix)` with `input - gpu_prefix`. Split ties
+  evenly for expected regret (excess mean TTFT over the faster path).
+  `boundary` uses separate prompts and an aligned rival inside the two
+  rounded scores. For 1,024 host tokens, weights 0.8 and 0.5 credit 819
+  and 512 tokens. A 656-token GPU rival flips the choice. If no strict
+  split fits, report `no_strict_split`. Never combine these two samples.
+- **Acceptance.** One first-token disagreement anywhere excludes the
+  entire setting. A replay candidate requires a positive lower 95% bound
+  on paired regret reduction over the configured credit on **both** sets and broad
+  regret no worse than weights 0 and 1. Check `reason` and `cpu_credit`.
+  These pointwise intervals are exploratory, especially at six rounds.
+  The tool does not change defaults or produce a global recommendation.
+
+## Single-worker host credit benchmark
+
+Run [host_credit.py](host_credit.py) separately from the multi-worker replay
+suite. It measures one local vLLM engine with synthetic token IDs. No Router
+process or AgentX corpus is needed. The regular CI scenarios are unchanged.
+
+Use an isolated CUDA GPU with enough room for the weights, 4 GiB of device KV
+and runtime overhead, plus 4 GiB of CPU offload memory. The probe targets
+vLLM 0.35.0 with native `OffloadingConnector`, dense full attention, FP16 KV
+and one rank. Run from the repository root with a new output filename.
+
+```bash
+PROBE=tests/python/e2e/perf/router_policy/host_credit.py
+CUDA_VISIBLE_DEVICES=0 python "$PROBE" measure host.jsonl \
+  --model Qwen/Qwen2.5-0.5B \
+  --revision 060db6499f32faf8b98477b0a26969ef7d8b9987 \
+  --lengths 512 2048 --hit-percent 50 --concurrency 1 4 --repeats 5
+```
+
+Each combination gets one warmup and five measured rounds in this example.
+The requested prefix rounds down to whole offload chunks (one 16-token block
+per chunk by default). Set `--blocks-per-chunk 16` to try the transfer
+granularity used by this suite's native worker launcher. A 100% target still
+leaves a suffix for computing logits. Choose distinct, nonzero aligned prefixes.
+
+Each round reuses an identical burst in randomized path order. Clear both
+tiers before each path. The cold path measures directly. The GPU and CPU
+paths first warm the prefix with a different suffix token outside the timed
+call. Only the CPU path resets GPU KV again, retaining connector state.
+The probe checks each request's cached count, preemptions and first-token
+latency, then checks local hits, external hits and load bytes for the burst.
+A CPU burst must load exactly `prefix × concurrency × KV bytes per token`.
+The per-token size is `2 × layers × KV heads × head size × 2` for FP16 K and V.
+
+Recompute the summary with the Python standard library on a CPU machine.
+Keep one engine configuration per file. Add `--strict-tokens` to fail on
+any first-token disagreement. By default the summary reports the count
+and keeps the measured triplet.
+
+```bash
+python "$PROBE" summarize host.jsonl > host-summary.json
+```
+
+The output lists mean time to first token in milliseconds by path.
+`savings_ratio` divides the mean cold-to-CPU saving by the mean cold-to-GPU
+saving. A negative value means CPU reuse took longer than cold computation.
+A nonpositive GPU saving gives `null`. Check the absolute differences
+when the denominator is small. Bursts can change completion order, so the
+ratio can exceed one.
+
+This measurement excludes HTTP, worker selection and event delivery.
+Router applies `--kv-penalty-host` to tokens and also considers load.
+Do not use the time ratio as a replacement weight without testing actual
+worker choices. [Check host event visibility](../../../../../docs/load_balancing/kv_aware.md#check-worker-local-cpu-reuse)
+separately.
+
+## Single-worker disk credit benchmark
+
+Use [disk_credit.py](disk_credit.py) with vLLM 0.35.0 on one isolated Linux
+GPU. The [profile workflow](CALIBRATION.md#filesystem-calibration) shares
+the host command and report format. The flag-only example uses dense FP16
+KV, 16-token blocks and 4 GiB each for
+device KV and the CPU tier. It stages filesystem reads through CPU memory
+with `TieringOffloadingSpec` and one `fs` tier. The direct GPU storage
+backend and GDS are outside its scope. Use an empty scratch directory on
+the target mount. The probe removes its own files after each drained path.
+
+```bash
+D=tests/python/e2e/perf/router_policy
+mkdir -p ./kv-scratch
+CUDA_VISIBLE_DEVICES=0 python "$D/disk_credit.py" scan disk.jsonl \
+  --root ./kv-scratch --model Qwen/Qwen2.5-0.5B \
+  --revision 060db6499f32faf8b98477b0a26969ef7d8b9987 \
+  --lengths 2048 --prefix-tokens 64 128 256 512 1024 1536 \
+  --concurrency 1 --repeats 6 --seed 8130000
+python "$D/disk_credit.py" summarize disk.jsonl > disk-summary.json
+```
+
+Use `--smoke-only` for a single probe. Every run starts with that same
+check. The summary requires only Python's standard library. Record the
+accelerator, driver, mount options and backing device with the JSONL file.
+The probe creates an isolated temporary subdirectory and removes it on
+exit. The raw output filename must be new.
+
+### What constitutes a disk restore
+
+- Before model initialization, try an aligned 4 MiB read on the actual mount.
+  Check its content and the reader's Linux storage counters. A successful
+  direct I/O probe alone can also occur on a memory filesystem.
+- Reuse the same synthetic IDs across each randomized comparison. Salt each
+  path separately because resetting the connector preserves files. Warm only
+  the intended prefix, wait for pending transfers, then clear GPU and CPU
+  state before the filesystem read. Reject a cold or GPU baseline with any
+  unexpected promotion.
+- The engine runs in process so [disk_io.py](disk_io.py) can observe vLLM's
+  synchronous fs calls inside each reader thread. Match warmed files to
+  loaded files. Check fs bytes using the padded slot stride, then check GPU
+  load bytes using the model's dense KV layout. Inspect both promotion and
+  allocation failures, preemptions, cached counts and first tokens.
+- The source of storage evidence is the change in `/proc/thread-self/io`
+  around each file batch. Require exact bytes and exclude memory filesystems.
+  Buffered reads request eviction of just the synced target files, with a
+  separate hot control during the probe. Readahead or missing accounting can
+  make a valid transfer inconclusive. This shows guest storage traffic only.
+- A failed probe or an invalid transfer stops the run. Unproven storage
+  reads produce `functional_only` and no credit. Preserve partial JSONL and
+  the error log if a run fails. After the probe, any first-token difference
+  in any phase excludes the entire setting from calibration. A `partial`
+  report lists those settings as `invalid_outputs` with mismatch counts and
+  no credit. Inspect raw token IDs before interpreting a difference.
+
+### Interpret the offline comparison
+
+The [shared scan](#tier-credit-calibration) compares against the configured
+Disk credit. The flag-only interface uses 0.3.
+Check `disk_credit`, `holdout` and `boundary` alongside the per-stage
+times, logical GPU bytes and guest storage bytes. A failure to verify
+storage on any targeted probe invalidates the whole calibration. File
+timings include the tiered connector on misses and can overlap other
+stages. Use `measure --hit-percent 50` for percentage-based grids.
+Historical files without a schema have broad holdouts only. Their
+estimates have not passed the additional boundary check.
+
+### Check Router visibility separately
+
+The timed probe leaves event publishing off. To check a deployment with
+vLLM 0.35.0, enable global KV cache events, set `enable_kv_events` on the
+`fs` tier and set `self_describing_kv_events` in the connector extra config.
+Check for group-0 `STORAGE` stores with full-width hashes, a matching block
+size and full-attention metadata. In a separate replay with 16-token
+blocks, placeholder stores with a zero block size triggered `InvalidBatch`.
+Check `vllm_router_kv_source_recovery_events_total` for `validation_failed`
+before attributing a missed placement to the disk credit.
+
 ## Run
 
 ### Worker startup ports

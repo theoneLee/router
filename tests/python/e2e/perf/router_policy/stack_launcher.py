@@ -26,6 +26,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from contextlib import ExitStack
@@ -277,6 +278,9 @@ def engine_command(run: RouterPolicyStack, i: int):
         "kv_cache_metrics_sample": pw.get("kv_cache_metrics_sample"),
         "kv_cache_memory_bytes": pw.get("kv_cache_memory_bytes", 107374182400),
     }
+    for key in ("enforce_eager", "enable_chunked_prefill"):
+        if key in pw:
+            engine[key] = pw[key]
     if cpu_bytes > 0:
         engine["kv_offloading_backend"] = "native"
         engine["kv_offloading_size"] = f"{cpu_bytes / (1024**3):g}"
@@ -286,10 +290,28 @@ def engine_command(run: RouterPolicyStack, i: int):
             "kv_connector_extra_config": {
                 "spec_name": "CPUOffloadingSpec",
                 "cpu_bytes_to_use": cpu_bytes,
-                "blocks_per_chunk": 16,
+                "blocks_per_chunk": pw.get("blocks_per_chunk", 16),
                 "self_describing_kv_events": True,
             },
         }
+        if parent := pw.get("fs_scratch_parent"):
+            # A fresh namespace per worker, retry and arm. Cleanup runs after
+            # stopping the processes and never touches the supplied parent.
+            root = run.port_leases.enter_context(
+                tempfile.TemporaryDirectory(prefix=f"kv-worker-{i}-", dir=parent)
+            )
+            engine["kv_transfer_config"]["kv_connector_extra_config"].update(
+                spec_name="TieringOffloadingSpec",
+                secondary_tiers=[
+                    dict(
+                        type="fs",
+                        root_dir=root,
+                        n_read_threads=2,
+                        n_write_threads=2,
+                        enable_kv_events=True,
+                    )
+                ],
+            )
     if run.case.prefill_count:
         engine["kv_transfer_config"] = {
             "kv_connector": "NixlConnector",
@@ -695,7 +717,10 @@ def run_router_policy_cell(
     if run_suffix is None:
         run_suffix = cell_run_suffix()
     os.environ["AGENTX_RUN_SUFFIX"] = run_suffix
-    model = str(prepare_model(case.model))
+    revision = case.per_worker.get("revision")
+    model = str(
+        prepare_model(case.model, revision) if revision else prepare_model(case.model)
+    )
     print(f"[router_policy] Using local model snapshot {model}", flush=True)
     # P/D KV discovery matches the replay model against the worker's model ID.
     case = replace(
