@@ -1,0 +1,30 @@
+{
+  "schema": "tier-calibration-v1",
+  "engine": {
+    "model": "Qwen/Qwen2.5-3B",
+    "revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+    "dtype": "float16",
+    "tensor_parallel_size": 1,
+    "block_size": 16,
+    "max_model_len": 2049,
+    "max_num_seqs": 1,
+    "max_num_batched_tokens": 4096,
+    "kv_cache_memory_bytes": 4294967296,
+    "enable_prefix_caching": true,
+    "enable_chunked_prefill": true,
+    "enforce_eager": true
+  },
+  "offloading": {
+    "backend": "native",
+    "cpu_kv_bytes": 4294967296,
+    "blocks_per_chunk": 1
+  },
+  "workload": {
+    "input_lengths": [2048],
+    "concurrency": [1],
+    "prefix_tokens": [64, 128, 256, 512, 1024, 1536],
+    "repeats": 6,
+    "seed": 8130000
+  },
+  "router": {"host_credit": 0.8, "disk_credit": 0.3}
+}
